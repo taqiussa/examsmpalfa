@@ -2,7 +2,7 @@
 # =====================================
 # Frontend Builder
 # =====================================
-FROM node:20-bookworm-slim AS fe_builder
+FROM node:24-bookworm-slim AS fe_builder
 
 WORKDIR /app/fe
 
