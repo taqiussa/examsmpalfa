@@ -16,9 +16,13 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     name: Build and Push Docker
     runs-on: ubuntu-latest
     timeout-minutes: 90
+
+    outputs:
+      digest: ${{ steps.build-image.outputs.digest }}
 
     steps:
       - name: Checkout source
@@ -34,6 +38,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and Push
+        id: build-image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -45,13 +50,17 @@ jobs:
           cache-to: type=gha,mode=max,scope=exam
 
   deploy:
-    name: Deploy Exam to Docker Swarm
+    if: github.ref == 'refs/heads/main'
+    name: Deploy Podman Quadlet
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
 
     steps:
+      - name: Checkout deployment helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Connect to Tailscale
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
@@ -90,19 +99,18 @@ jobs:
           ssh-keygen -y \
             -f ~/.ssh/github_actions_siakad \
             | ssh-keygen -lf -
-
-      - name: Deploy Exam to Swarm
-        shell: bash
+      - name: Deploy smpalfa_exam
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
           SSH_PORT: ${{ vars.EXAM_SSH_PORT || '1817' }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           test -n "$SSH_HOST"
           test -n "$SSH_USER"
-
+          IMAGE_REF="docker.io/taqiussa/smpalfa@$IMAGE_DIGEST"
           ssh \
             -i ~/.ssh/github_actions_siakad \
             -o IdentitiesOnly=yes \
@@ -111,39 +119,4 @@ jobs:
             -o ConnectTimeout=15 \
             -p "$SSH_PORT" \
             "$SSH_USER@$SSH_HOST" \
-            bash -s <<'REMOTE'
-
-          set -euo pipefail
-
-          IMAGE="taqiussa/smpalfa:exam"
-          SERVICE="smpalfa_exam"
-
-          echo "Checking Docker Swarm service"
-          docker service inspect "$SERVICE" >/dev/null
-
-          echo "Pulling Docker image: $IMAGE"
-          docker pull "$IMAGE"
-
-          echo "Updating Docker Swarm service: $SERVICE"
-          docker service update \
-            --image "$IMAGE" \
-            --with-registry-auth \
-            --no-resolve-image \
-            --force \
-            --update-delay 10s \
-            --detach=false \
-            --update-order start-first \
-            --update-failure-action rollback \
-            "$SERVICE"
-
-          echo "Deployment completed successfully"
-
-          docker service ps "$SERVICE" --no-trunc
-
-          echo "Current service image:"
-          CURRENT_IMAGE="$(docker service inspect "$SERVICE" \
-            --format '{{.Spec.TaskTemplate.ContainerSpec.Image}}')"
-          echo "$CURRENT_IMAGE"
-          test "$CURRENT_IMAGE" = "$IMAGE"
-
-          REMOTE
+            bash -s -- "$IMAGE_REF" smpalfa_exam < scripts/deploy-quadlet.sh
