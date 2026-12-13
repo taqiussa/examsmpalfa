@@ -129,7 +129,18 @@ for name in "$@"; do
 done
 
 # Pull once while the current version is still serving. No registry secrets are printed.
-podman pull "$image" >/dev/null
+# Stale Docker Hub credentials can fail pulls even for public images.
+if ! podman pull "$image" >/dev/null 2>"$tmp/pull-error.log"; then
+  if [[ "$image" == docker.io/taqiussa/* ]] &&
+    grep -Eqi "invalid username/password|unauthorized|authentication required|access denied" "$tmp/pull-error.log"; then
+    printf '%s\n' 'Docker Hub login was rejected; retrying this image with anonymous read access.' >&2
+    printf '{"auths":{}}\n' >"$tmp/public-auth.json"
+    podman pull --authfile "$tmp/public-auth.json" "$image" >/dev/null
+  else
+    cat "$tmp/pull-error.log" >&2
+    exit 1
+  fi
+fi
 new="$(podman image inspect --format '{{.Id}}' "$image")"
 [[ "$new" =~ ^(sha256:)?[a-f0-9]{64}$ ]] || fail 'Cannot resolve the pulled image ID.'
 
