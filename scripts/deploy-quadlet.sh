@@ -9,6 +9,15 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 image="$1"; shift
 [[ "$image" =~ ^[a-z0-9.-]+(/[a-z0-9._-]+)+(:[a-zA-Z0-9_.-]+)?(@sha256:[a-f0-9]{64})?$ && ( "$image" == *@sha256:* || "${image##*/}" == *:* ) ]] ||
   fail 'Image must be a fully qualified tagged or digest-pinned reference.'
+# containers/image's Docker transport does not accept a tag AND digest.
+# Keep the published tag in Actions; the host pull and Quadlet use the canonical digest.
+if [[ "$image" == *@sha256:* ]]; then
+  repository="${image%@*}"
+  if [[ "${repository##*/}" == *:* ]]; then
+    repository="${repository%:*}"
+  fi
+  image="$repository@${image##*@}"
+fi
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
