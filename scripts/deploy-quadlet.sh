@@ -26,7 +26,7 @@ exec 9>"$XDG_RUNTIME_DIR/github-quadlet-deploy.lock"
 flock -w 180 9 || fail 'Another Quadlet deployment is still running.'
 dir="$(realpath -- "${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd")"
 tmp="$(mktemp -d "$XDG_RUNTIME_DIR/github-quadlet-deploy.XXXXXX")"
-declare -a names=() paths=() old_ids=() changed=()
+declare -a names=() units=() paths=() old_ids=() changed=()
 declare -A seen=()
 
 replace_image() {
@@ -94,7 +94,7 @@ cleanup() {
     done
     if systemctl --user daemon-reload; then
       for i in "${restored[@]}"; do
-        if systemctl --user restart "taqius-quadlet-${names[i]}.service" &&
+        if systemctl --user restart "${units[i]}" &&
           wait_ready "${names[i]}" "${old_ids[i]}"; then
           printf 'Previous image running: %s\n' "${names[i]}" >&2
         else
@@ -110,22 +110,56 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Resolve the systemd unit without changing the Podman container name.
+resolve_quadlet() {
+  local name="$1" missing_ok="${2:-no}" unit path
+  local -a candidates=() sources=()
+  for unit in "$name.service" "taqius-quadlet-$name.service"; do
+    path="$(systemctl --user show "$unit" -p SourcePath --value 2>/dev/null)" || continue
+    [[ -n "$path" ]] || continue
+    [[ -f "$path" && ! -L "$path" ]] || fail "Invalid Quadlet source for $unit"
+    path="$(realpath -- "$path")"
+    [[ "$path" == "$dir/"* && "${path##*/}" == "${unit%.service}.container" && -w "$path" ]] ||
+      fail "Unexpected Quadlet source for $unit"
+    grep -Fxq "ContainerName=$name" "$path" || fail "Quadlet source does not declare $name"
+    candidates+=("$unit")
+    sources+=("$path")
+  done
+  if (( ${#candidates[@]} == 0 )) && [[ "$missing_ok" == yes ]]; then
+    return 0
+  fi
+  (( ${#candidates[@]} == 1 )) || fail "Expected one Quadlet unit for $name, found ${#candidates[@]}"
+  printf '%s\n%s\n' "${candidates[0]}" "${sources[0]}"
+}
+
+check_standby_definition() {
+  local name="$1" resolved dormant rc
+  resolved="$(resolve_quadlet "$name" yes)"
+  [[ -z "$resolved" ]] || return 0
+  if podman container exists "$name"; then
+    fail "Unmanaged standby container exists: $name"
+  else
+    rc=$?
+    [[ "$rc" == 1 ]] || fail "Cannot check standby container: $name"
+  fi
+  dormant="$(find "$dir" \( -name "$name.container" -o -name "taqius-quadlet-$name.container" \) -print -quit)"
+  [[ -z "$dormant" ]] || fail "Unloaded standby Quadlet exists: $name"
+}
+
 # Resolve all targets and preserve their existing running image before any update.
 for name in "$@"; do
   [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ && -z "${seen[$name]:-}" ]] || fail "Invalid or duplicate service: $name"
   seen[$name]=1
-  unit="taqius-quadlet-$name.service"
-  path="$(systemctl --user show "$unit" -p SourcePath --value)"
-  [[ -n "$path" && -f "$path" ]] || fail "No Quadlet source for $unit"
-  path="$(realpath -- "$path")"
-  [[ "$path" == "$dir/"*.container && -w "$path" ]] || fail "Unexpected Quadlet source for $unit"
-  grep -Fxq "ContainerName=$name" "$path" || fail "Quadlet source does not declare $name"
+  resolved="$(resolve_quadlet "$name")"
+  unit="${resolved%%$'\n'*}"
+  path="${resolved#*$'\n'}"
+  check_standby_definition "${name}_green"
   old="$(podman container inspect --format '{{.Image}}' "$name")"
   [[ "$old" =~ ^(sha256:)?[a-f0-9]{64}$ ]] || fail "Cannot preserve previous image for $name"
   [[ "$old" == sha256:* ]] || old="sha256:$old"
   i="${#names[@]}"
   cp -p -- "$path" "$tmp/$i.container"
-  names+=("$name"); paths+=("$path"); old_ids+=("$old")
+  names+=("$name"); units+=("$unit"); paths+=("$path"); old_ids+=("$old")
 done
 
 # Pull once while the current version is still serving. No registry secrets are printed.
@@ -168,14 +202,37 @@ def command(*args, check=True):
 def inspect(name):
     return json.loads(command("podman", "inspect", name).stdout)[0]
 
-def source(name):
-    raw=command("systemctl","--user","show",unit(name),"-p","SourcePath","--value").stdout.strip()
-    p=Path(raw)
-    require(raw and p.is_file() and not p.is_symlink(), f"{name}: Quadlet source not found")
-    return p
+def resolve_quadlet(name, missing_ok=False):
+    root=(Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home()/".config"))/"containers/systemd").resolve(strict=True)
+    candidates=[]
+    for unit in (name+".service", "taqius-quadlet-"+name+".service"):
+        raw=command("systemctl","--user","show",unit,"-p","SourcePath","--value",check=False).stdout.strip()
+        if not raw:
+            continue
+        path=Path(raw)
+        require(path.is_file() and not path.is_symlink(), f"{name}: invalid Quadlet source for {unit}")
+        path=path.resolve(strict=True)
+        require(path.is_relative_to(root) and path.name==unit.removesuffix(".service")+".container"
+                and os.access(path,os.W_OK), f"{name}: unexpected Quadlet source for {unit}")
+        require(f"ContainerName={name}" in path.read_text().splitlines(), f"{name}: Quadlet has unexpected ContainerName")
+        candidates.append((unit,path))
+    if not candidates and missing_ok:
+        return None
+    require(len(candidates)==1, f"{name}: expected one Quadlet unit, found {len(candidates)}")
+    return candidates[0]
 
-def unit(name):
-    return "taqius-quadlet-"+name+".service"
+def target_quadlet(base, target, canonical_unit, canonical, existing):
+    if target==base:
+        return canonical_unit,canonical
+    resolved=resolve_quadlet(target,missing_ok=True)
+    if resolved:
+        return resolved
+    require(existing is None, f"{target}: unmanaged standby container exists")
+    root=(Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home()/".config"))/"containers/systemd").resolve(strict=True)
+    for basename in (target+".container", "taqius-quadlet-"+target+".container"):
+        require(not any(root.rglob(basename)), f"{target}: unloaded standby Quadlet exists")
+    prefix="taqius-quadlet-" if canonical_unit.startswith("taqius-quadlet-") else ""
+    return prefix+target+".service", canonical.parent/(prefix+target+".container")
 
 def status(name):
     p=command("podman","container","inspect",name,check=False)
@@ -212,7 +269,7 @@ DIRECT=re.compile(r"""(?m)^[ \t]*(?:-[ \t]*)?url\s*[:=]\s*["']?https?://([A-Za-z
 BLOCK=re.compile(r"(?ms)^\[Container\][ \t]*\n(.*?)(?=^\[|\Z)")
 
 def plan(base, conf, tfiles):
-    canonical=source(base)
+    canonical_unit,canonical=resolve_quadlet(base)
     template=canonical.read_text()
     base_meta=status(base)
     require(base_meta, f"{base}: canonical slot must still exist (needed by existing hooks)")
@@ -231,9 +288,11 @@ def plan(base, conf, tfiles):
     target=base if active==green else green
     live=status(active)
     require(live and live["State"]["Status"]=="running", f"{base}: routed slot is not running")
-    return dict(base=base, unit=unit(target), canonical=canonical, template=template,
+    existing=status(target)
+    target_unit,target_path=target_quadlet(base,target,canonical_unit,canonical,existing)
+    return dict(base=base, unit=target_unit, target_path=target_path, template=template,
                 net=net, host=hosts[0], port=hit[3], active=active,target=target,
-                existing=status(target), span=hit.span(2))
+                existing=existing, span=hit.span(2))
 
 def candidate_config(item, image):
     template=item["template"]
@@ -358,7 +417,7 @@ def run(image,digest,bases):
     route_touched=False
     try:
         for x in items:
-            q=x["canonical"] if x["target"]==x["base"] else x["canonical"].parent/(x["unit"].removesuffix(".service")+".container")
+            q=x["target_path"]
             require(not q.is_symlink(), "unexpected Quadlet symlink")
             existed=q.exists()
             old=q.read_bytes() if existed else None
