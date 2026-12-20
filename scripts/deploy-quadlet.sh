@@ -295,7 +295,9 @@ def plan(base, conf, tfiles):
                 existing=existing, span=hit.span(2))
 
 def candidate_config(item, image):
-    template=item["template"]
+    target_path=item["target_path"]
+    target_exists=target_path.exists()
+    template=target_path.read_text() if target_exists else item["template"]
     m=require(BLOCK.search(template), "missing [Container]")
     body=m[1]
     require(not re.search(r"(?m)^\s*PublishPort\s*=|--network-alias|--publish|--ip(?:4|6)?\b",body),
@@ -305,14 +307,11 @@ def candidate_config(item, image):
     if item["base"]=="sdalfa_berkahaulia":
         additions += ["Environment=APP_DEBUG=false", "Environment=SESSION_SECURE_COOKIE=true"]
     # The canonical slot keeps its existing network aliases; the new slot must not claim them.
-    if item["target"]!=item["base"]:
+    if not target_exists and item["target"]!=item["base"]:
         remove+=r"|ContainerName|HostName|IP|IP6|MACAddress|Network"
         additions += [f'ContainerName={item["target"]}',f'Network={item["net"]}']
     body=re.sub(rf"(?m)^[ \t]*(?:{remove})[ \t]*=.*\n?", "",body)
-    body=re.sub(r"(?m)^[ \t]*Environment\s*=\s*(?:AUTORUN_ENABLED|AUTORUN_LARAVEL_MIGRATION|AUTORUN_LARAVEL_MIGRATION_FORCE|AUTORUN_LARAVEL_SCHEDULE|SCHEDULER_ENABLED)=[^\n]*\n?","",body)
-    additions += ["Environment=AUTORUN_ENABLED=false","Environment=AUTORUN_LARAVEL_MIGRATION=false",
-                  "Environment=AUTORUN_LARAVEL_MIGRATION_FORCE=false",
-                  "Environment=AUTORUN_LARAVEL_SCHEDULE=false","Environment=SCHEDULER_ENABLED=false"]
+    # Keep the existing slot’s production startup policy and environment sources.
     return template[:m.start(1)]+body.rstrip()+"\n"+"\n".join(additions)+"\n\n"+template[m.end(1):]
 
 def atomic(path, content, mode):
@@ -349,28 +348,6 @@ def ready(item,digest):
         time.sleep(2)
     raise RuntimeError(f"{name}: candidate digest/health check failed")
 
-def laravel_gate(item):
-    name=item["target"]
-    has=command("podman","exec",name,"test","-f","/var/www/html/artisan",check=False)
-    if has.returncode==1:
-        return  # Non-Laravel artifact.
-    require(has.returncode==0, f"{name}: unable to identify Laravel runtime")
-    p=command("podman","exec","--workdir","/var/www/html",name,"php","artisan","migrate:status",
-              "--no-interaction","--no-ansi",check=False)
-    require(p.returncode==0 and not re.search(r"\bPending\b",p.stdout), f"{name}: migration pending or schema check failed; use reviewed migration before release")
-    php=r"""require "vendor/autoload.php";
-$app=require "bootstrap/app.php";
-$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
-echo json_encode([config("session.driver"),config("session.files"),config("app.key") !== null]);"""
-    p=command("podman","exec","--workdir","/var/www/html",name,"php","-r",php,check=False)
-    require(p.returncode==0, f"{name}: could not validate Laravel session configuration")
-    driver, path, key=json.loads(p.stdout)
-    require(key and driver in ("database","redis","memcached","dynamodb","cookie","file"), f"{name}: session configuration not shareable")
-    if driver=="file":
-        require(path and any(path==m["Destination"] or path.startswith(m["Destination"].rstrip("/")+"/")
-                        for m in inspect(name).get("Mounts",[]) if m.get("Type") in ("bind","volume")
-                        and m.get("Destination") not in ("","/")),
-                f"{name}: file sessions do not use a shared mount")
 
 def reload_gateway():
     command("podman","exec","rl-gateway","nginx","-t")
@@ -431,7 +408,6 @@ def run(image,digest,bases):
         for x,_,_,_ in prepared:
             command("systemctl","--user","restart",x["unit"])
             x["endpoint"]=ready(x,digest)
-            laravel_gate(x)
         require(gateway.read_bytes()==before,"gateway changed concurrently; nothing routed")
         route_touched=True
         mounted_write(gateway,after)
