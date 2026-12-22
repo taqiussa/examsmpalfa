@@ -250,49 +250,199 @@ def aliases(base, mounted, active_cfg):
     names.discard(green)
     return net, names
 
-def gateway_file(mounts):
-    p=[Path(m["Source"]) for m in mounts if m.get("Destination")=="/etc/nginx/conf.d/default.conf"]
-    require(len(p)==1 and p[0].is_file() and not p[0].is_symlink() and os.access(p[0],os.W_OK),
-            "Nginx gateway writable mounted file not found")
-    return p[0]
+ROUTE_SPECS=[["smpalfa_exam","rl-rust-examsmpalfa",["exam.smpalmusyaffa.sch.id"],"websecure",3000]]
 
-def direct_files(mounts):
-    for m in mounts:
-        destination=m.get("Destination")
-        if destination in ("/etc/traefik","/etc/traefik/dynamic"):
-            root=Path(m["Source"])/"dynamic" if destination=="/etc/traefik" else Path(m["Source"])
-            if root.is_dir():
-                yield from sorted(p for p in root.iterdir() if p.suffix in (".yml",".yaml",".toml") and p.is_file())
+def route_file(mounts):
+    direct=[Path(m["Source"]) for m in mounts if m.get("Destination")=="/etc/traefik/dynamic"]
+    parents=[Path(m["Source"])/"dynamic" for m in mounts if m.get("Destination")=="/etc/traefik"]
+    root=direct or parents
+    require(len(root)==1 and root[0].is_dir(), "unique mounted Traefik dynamic directory required")
+    path=root[0]/"apps.yml"
+    require(path.is_file() and not path.is_symlink() and os.access(path,os.W_OK), "writable apps.yml is required")
+    return path
 
-ROUTE=re.compile(r"(?m)^[ \t]*server \{[^\n]*?server_name[ \t]+([^;]+);[^\n]*?set \$[a-zA-Z0-9_]+ http://([a-zA-Z0-9_.-]+):(\d+);")
-DIRECT=re.compile(r"""(?m)^[ \t]*(?:-[ \t]*)?url\s*[:=]\s*["']?https?://([A-Za-z0-9_.-]+):\d+""")
+def parse_route_config(text):
+    import yaml
+    class UniqueLoader(yaml.SafeLoader):
+        pass
+    def mapping(loader,node):
+        pairs=loader.construct_pairs(node)
+        result={}
+        for key,value in pairs:
+            require(key not in result, f"duplicate YAML key: {key}")
+            result[key]=value
+        return result
+    UniqueLoader.add_constructor("tag:yaml.org,2002:map",mapping)
+    cfg=yaml.load(text,Loader=UniqueLoader)
+    require(isinstance(cfg,dict) and isinstance(cfg.get("http"),dict),"expected Traefik http configuration")
+    return cfg
+
+def direct_plan(base,conf,names):
+    cfg=parse_route_config(conf)["http"]
+    expected=[spec for spec in ROUTE_SPECS if spec[0]==base]
+    require(expected,f"{base}: no explicit Traefik route mapping")
+    routers,services=cfg["routers"],cfg["services"]
+    routes=[]
+    for _,router,hosts,ep,port in expected:
+        r=routers.get(router,{})
+        require(r.get("service")==router and r.get("entryPoints")==[ep],f"{router}: unexpected service/entrypoint")
+        rule=r.get("rule","")
+        terms=[t.strip() for t in rule.split("||")]
+        actual=[re.fullmatch(r"Host\(\x60([A-Za-z0-9.-]+)\x60\)",t) for t in terms]
+        require(all(actual) and sorted(m[1] for m in actual)==sorted(hosts),f"{router}: unexpected host rule")
+        lb=services.get(router,{}).get("loadBalancer",{})
+        servers=lb.get("servers",[])
+        require(len(servers)==1 and isinstance(servers[0],dict),f"{router}: expected one backend")
+        url=servers[0].get("url")
+        allowed={f"http://{slot}:{port}" for slot in (base,base+"_green")}
+        require(url in allowed and lb.get("passHostHeader",True) is True,f"{router}: backend not an exact managed slot")
+        routes.append(dict(router=router,hosts=hosts,entrypoint=ep,port=port,old_url=url))
+    # Refuse to deploy if another apps.yml service refers to this application/alias
+    # outside the reviewed mapping, even if it is not currently linked by a router.
+    reviewed={route["router"] for route in routes}
+    for svc,val in services.items():
+        for server in val.get("loadBalancer",{}).get("servers",[]):
+            m=re.fullmatch(r"https?://([A-Za-z0-9_.-]+):[0-9]+",server.get("url",""))
+            if m and m[1] in (names|{base,base+"_green"}):
+                require(svc in reviewed,f"{base}: unexpected backend service {svc}")
+    active={r["old_url"].split("://",1)[1].rsplit(":",1)[0] for r in routes}
+    ports={r["port"] for r in routes}
+    require(len(active)==1 and len(ports)==1,f"{base}: public/private/LAN routes disagree")
+    # Local apps retain the LAN hostname for direct readiness probes.
+    preferred=next((r for r in routes if r["entrypoint"]=="lan"),routes[0])
+    return next(iter(active)),str(next(iter(ports))),preferred["hosts"],routes
+
+def route_candidate(conf,items):
+    import yaml
+    cfg=parse_route_config(conf)
+    changed=set()
+    for item in items:
+        for r in item["routes"]:
+            router=r["router"]
+            require(router not in changed,"overlapping Traefik service changes")
+            changed.add(router)
+            servers=cfg["http"]["services"][router]["loadBalancer"]["servers"]
+            require(servers[0]["url"]==r["old_url"],f"{router}: backend changed while constructing candidate")
+            servers[0]["url"]=f'http://{item["target"]}:{r["port"]}'
+    candidate=yaml.safe_dump(cfg,sort_keys=False).encode()
+    require(parse_route_config(candidate)==cfg,"candidate YAML changed semantics")
+    return candidate
+
+def origin_get(host,ep,path,marker=None):
+    args=["curl","--noproxy","*","-ksS","--max-time","5"]
+    args += ["-w","\n%{http_code}"] if marker else ["-o","/dev/null","-w","%{http_code}"]
+    if ep=="websecure":
+        args += ["--connect-to",f"{host}:443:127.0.0.1:28443",f"https://{host}{path}"]
+    elif ep=="private":
+        args += ["-H","Host: "+host,"http://127.0.0.1:28080"+path]
+    elif ep=="lan":
+        args += ["-H","Host: "+host,"http://192.168.102.11:8080"+path]
+    else:
+        raise RuntimeError(f"unknown entrypoint {ep}")
+    p=command(*args,check=False)
+    if marker:
+        body,_,code=p.stdout.rpartition("\n")
+        return int(code) if p.returncode==0 and code.isdigit() and marker in body else 0
+    return int(p.stdout) if p.returncode==0 and p.stdout.isdigit() else 0
+
+def prove_routes(items,old=False,health=False):
+    import uuid
+    remaining={}
+    for x in items:
+        for r in x["routes"]:
+            for host in r["hosts"]:
+                key=(host,r["router"]+"@file")
+                url=r["old_url"] if old else f'http://{x["target"]}:{r["port"]}'
+                require(key not in remaining,"duplicate route probe")
+                remaining[key]=(x,r,url)
+    due=time.monotonic()+60
+    while remaining and time.monotonic()<due:
+        pending={}
+        for key,(x,r,url) in remaining.items():
+            host,router=key
+            # A unique, harmless GET path identifies this exact request in access logs.
+            path="/__quadlet_route_probe_"+uuid.uuid4().hex
+            code=origin_get(host,r["entrypoint"],path)
+            if 200<=code<500 and code!=429:
+                health_ok=True
+                if health:
+                    api=globals().get("API_BASE")
+                    marker="Failed to Get Token, empty key" if api=="smpalfa_api" else None
+                    actual=origin_get(host,r["entrypoint"],x["endpoint"],marker)
+                    health_ok=(actual==405) if api=="smkalfa_api" else (200<=actual<400)
+                if health_ok:
+                    pending[path]=(key,url)
+        if pending:
+            logs=command("podman","logs","--since","90s","a_traefik",check=False)
+            if logs.returncode==0:
+                for line in (logs.stdout+"\n"+logs.stderr).splitlines():
+                    try: row=json.loads(line)
+                    except (ValueError,TypeError): continue
+                    if not isinstance(row,dict): continue
+                    path=row.get("RequestPath")
+                    if path not in pending: continue
+                    key,url=pending[path]
+                    if (row.get("RequestHost"),row.get("RouterName"))==key and str(row.get("ServiceURL","")).rstrip("/")==url:
+                        remaining.pop(key,None)
+        if remaining: time.sleep(1)
+    require(not remaining,"Traefik effective route proof failed: "+str(sorted(remaining)))
+
+def wait_drained(item):
+    # No fixed five-minute delay. A running standby must have no remaining
+    # inbound TCP connections on its application port before it can be restarted.
+    name=item["target"]
+    due=time.monotonic()+60
+    quiet=0
+    while time.monotonic()<due:
+        meta=status(name)
+        if not meta or meta["State"]["Status"]!="running":
+            return
+        pid=meta["State"].get("Pid")
+        require(isinstance(pid,int) and pid>0,f"{name}: missing network namespace PID")
+        lines=[]
+        for family in ("tcp","tcp6"):
+            path=Path(f"/proc/{pid}/net/{family}")
+            try:
+                text=path.read_text()
+            except FileNotFoundError:
+                if family=="tcp6": continue
+                raise
+            except PermissionError:
+                result=command("podman","exec",name,"cat",f"/proc/net/{family}",check=False)
+                require(result.returncode==0,f"{name}: cannot inspect {family} for drain")
+                text=result.stdout
+            lines.extend(text.splitlines()[1:])
+        port=int(item["port"])
+        busy=False
+        for line in lines:
+            fields=line.split()
+            require(len(fields)>=4,"unexpected kernel socket table")
+            # ESTABLISHED, SYN_SENT, SYN_RECV, CLOSE_WAIT, NEW_SYN_RECV.
+            if int(fields[1].rsplit(":",1)[1],16)==port and fields[3] in ("01","02","03","08","0C"):
+                busy=True
+        quiet=0 if busy else quiet+1
+        if quiet>=2: return
+        time.sleep(1)
+    raise RuntimeError(f"{name}: previous requests still active; no restart performed")
+
 BLOCK=re.compile(r"(?ms)^\[Container\][ \t]*\n(.*?)(?=^\[|\Z)")
 
-def plan(base, conf, tfiles):
+def plan(base, conf):
     canonical_unit,canonical=resolve_quadlet(base)
     template=canonical.read_text()
     base_meta=status(base)
     require(base_meta, f"{base}: canonical slot must still exist (needed by existing hooks)")
     net,names=aliases(base,base_meta,template)
     green=base+"_green"
-    allnames=names|{green}
-    for path, body in tfiles:
-        if any(m[1] in allnames for m in DIRECT.finditer(body)):
-            raise RuntimeError(f"{base}: direct Traefik route in {path.name}; requires explicit mapping, not switched")
-    found=[m for m in ROUTE.finditer(conf) if m[2] in allnames]
-    require(len(found)==1, f"{base}: expected one exact Nginx target, found {len(found)}")
-    hit=found[0]
-    hosts=hit[1].split()
-    require(hosts and all(re.fullmatch(r"[A-Za-z0-9.-]+",h) for h in hosts), f"{base}: unsupported host rule")
-    active=green if hit[2]==green else base
+    active,port,hosts,routes=direct_plan(base,conf,names)
     target=base if active==green else green
     live=status(active)
     require(live and live["State"]["Status"]=="running", f"{base}: routed slot is not running")
     existing=status(target)
     target_unit,target_path=target_quadlet(base,target,canonical_unit,canonical,existing)
     return dict(base=base, unit=target_unit, target_path=target_path, template=template,
-                net=net, host=hosts[0], port=hit[3], active=active,target=target,
-                existing=existing, span=hit.span(2))
+                net=net, host=hosts[0], port=port, active=active,target=target,
+                existing=existing, routes=routes)
 
 def candidate_config(item, image):
     target_path=item["target_path"]
@@ -327,10 +477,13 @@ def atomic(path, content, mode):
         Path(t).unlink(missing_ok=True)
 
 def web(host, target, port, endpoint, content=None):
-    opts=["podman","exec","rl-gateway","wget","-q","-T","4","-O","-","--header","Host: "+host,
-          f"http://{target}:{port}{endpoint}"]
-    p=command(*opts,check=False)
-    return p.returncode==0 and (content is None or all(s in p.stdout for s in content))
+    proto="http" if host.endswith((".lokal",".localhost")) else "https"
+    p=command("podman","exec","a_traefik","wget","-S","-T","4","-O","-",
+              "--header","Host: "+host,"--header","X-Forwarded-Proto: "+proto,
+              f"http://{target}:{port}{endpoint}",check=False)
+    status=re.search(r"HTTP/\d(?:\.\d)?\s+(\d{3})",p.stderr)
+    first=int(status[1]) if status else 0
+    return p.returncode==0 and 200<=first<300 and (content is None or all(s in p.stdout for s in content))
 
 def ready(item,digest):
     name=item["target"]
@@ -349,29 +502,19 @@ def ready(item,digest):
     raise RuntimeError(f"{name}: candidate digest/health check failed")
 
 
-def reload_gateway():
-    command("podman","exec","rl-gateway","nginx","-t")
-    command("podman","exec","rl-gateway","nginx","-s","reload")
-
-def mounted_write(path, data):
-    # Do not replace inode: Nginx is bind-mounted to this exact host file.
-    with path.open("r+b") as fp:
-        fp.write(data)
-        fp.truncate()
-        fp.flush()
-        os.fsync(fp.fileno())
-
 def run(image,digest,bases):
     require(re.fullmatch(r".+@sha256:[0-9a-f]{64}",image), "image must be pinned to a digest")
     digest=digest.removeprefix("sha256:")
     require(re.fullmatch(r"[0-9a-f]{64}",digest), "unexpected image ID")
     require(bases and len(set(bases))==len(bases) and all(re.fullmatch(r"[a-z0-9][a-z0-9_]+",n) for n in bases), "invalid release target list")
-    gateway=gateway_file(inspect("rl-gateway")["Mounts"])
-    before=gateway.read_bytes()
+    route_path=route_file(inspect("a_traefik")["Mounts"])
+    before=route_path.read_bytes()
+    route_mode=route_path.stat().st_mode & 0o777
     conf=before.decode()
-    tfiles=[(p,p.read_text()) for p in set(direct_files(inspect("a_traefik")["Mounts"]))]
-    items=[plan(base,conf,tfiles) for base in bases]
-    require(len({x["span"] for x in items})==len(items), "conflicting route edits")
+    items=[plan(base,conf) for base in bases]
+    prove_routes(items,old=True)
+    for item in items:
+        wait_drained(item)
     root=Path.home()/".local/state/quadlet-blue-green"
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
     previous={}
@@ -379,17 +522,14 @@ def run(image,digest,bases):
         guard=root/(x["base"]+".json")
         if guard.exists():
             last=json.loads(guard.read_text())
-            require(last.get("active")==x["active"], f'{x["base"]}: release state disagrees with Nginx')
-            require(time.time()-last["switched_at"]>=300, f'{x["base"]}: previous slot still in five-minute drain window')
+            require(last.get("active")==x["active"], f'{x["base"]}: release state disagrees with Traefik')
         previous[x["base"]]=guard
+    previous_bytes={base:(p.read_bytes() if p.exists() else None) for base,p in previous.items()}
     state=Path(tempfile.mkdtemp(prefix="release-",dir=root))
-    (state/"gateway.before").write_bytes(before)
-    after=conf
-    for x in sorted(items,key=lambda a:a["span"],reverse=True):
-        lo,hi=x["span"]
-        after=after[:lo]+x["target"]+after[hi:]
-    after=after.encode()
-    (state/"gateway.after").write_bytes(after)
+    (state/"traefik.before.yml").write_bytes(before)
+    (state/"traefik.path").write_text(str(route_path))
+    after=route_candidate(conf,items)
+    (state/"traefik.after.yml").write_bytes(after)
     prepared=[]
     route_touched=False
     try:
@@ -408,18 +548,10 @@ def run(image,digest,bases):
         for x,_,_,_ in prepared:
             command("systemctl","--user","restart",x["unit"])
             x["endpoint"]=ready(x,digest)
-        require(gateway.read_bytes()==before,"gateway changed concurrently; nothing routed")
+        require(route_path.read_bytes()==before,"Traefik route changed concurrently; nothing routed")
         route_touched=True
-        mounted_write(gateway,after)
-        reload_gateway()
-        for x in items:
-            ok=False
-            for _ in range(12):
-                # Nginx routes by Host. This is an ingress probe, not a blind write retry.
-                if web(x["host"],"127.0.0.1","8080",x["endpoint"]):
-                    ok=True; break
-                time.sleep(1)
-            require(ok,f'{x["base"]}: routed health probe failed')
+        atomic(route_path,after,route_mode)
+        prove_routes(items,health=True)
         for x in items:
             p=previous[x["base"]]
             atomic(p,json.dumps(dict(active=x["target"],previous=x["active"],switched_at=time.time(),backup=str(state))).encode(),0o600)
@@ -429,11 +561,18 @@ def run(image,digest,bases):
         can_restore=True
         if route_touched:
             try:
-                mounted_write(gateway,before)
-                reload_gateway()
-            except Exception:
+                require(route_path.read_bytes() in (before,after),"Traefik config changed during rollback")
+                atomic(route_path,before,route_mode)
+                prove_routes(items,old=True)
+                for x in items:
+                    wait_drained(x)
+                for base,p in previous.items():
+                    original=previous_bytes[base]
+                    if original is None: p.unlink(missing_ok=True)
+                    else: atomic(p,original,0o600)
+            except Exception as rollback_error:
                 can_restore=False
-                print(f"Gateway rollback failed; leave both slots running and restore from {state}",file=sys.stderr)
+                print(f"Traefik rollback not fully verified: {rollback_error}; leave both slots running; backup: {state}",file=sys.stderr)
         if can_restore:
             for x,q,old,mode in reversed(prepared):
                 command("systemctl","--user","stop",x["unit"],check=False)
