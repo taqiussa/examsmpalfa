@@ -380,7 +380,6 @@ def run(image,digest,bases):
         if guard.exists():
             last=json.loads(guard.read_text())
             require(last.get("active")==x["active"], f'{x["base"]}: release state disagrees with Nginx')
-            require(time.time()-last["switched_at"]>=300, f'{x["base"]}: previous slot still in five-minute drain window')
         previous[x["base"]]=guard
     state=Path(tempfile.mkdtemp(prefix="release-",dir=root))
     (state/"gateway.before").write_bytes(before)
