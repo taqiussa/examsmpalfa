@@ -2,7 +2,7 @@
 # =====================================
 # Frontend Builder
 # =====================================
-FROM node:24-bookworm-slim AS fe_builder
+FROM docker.io/library/node:24-bookworm-slim AS fe_builder
 
 WORKDIR /app/fe
 
@@ -18,7 +18,7 @@ RUN npm run build
 # =====================================
 # Rust Builder
 # =====================================
-FROM rust:1.94.0-bookworm AS rust_builder
+FROM docker.io/library/rust:1.94.0-bookworm AS rust_builder
 
 WORKDIR /app
 
@@ -62,7 +62,7 @@ RUN rm -f /app/target/release/exam \
 # =====================================
 # Production Runtime
 # =====================================
-FROM debian:bookworm-slim AS runtime
+FROM docker.io/library/debian:bookworm-slim AS runtime
 
 WORKDIR /app
 

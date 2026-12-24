@@ -552,6 +552,12 @@ def run(image,digest,bases):
         route_touched=True
         atomic(route_path,after,route_mode)
         prove_routes(items,health=True)
+        # Observe the switched route briefly while rollback is still armed.
+        time.sleep(10)
+        require(route_path.read_bytes()==after,"Traefik route changed during stabilization")
+        for x in items:
+            x["endpoint"]=ready(x,digest)
+        prove_routes(items,health=True)
         for x in items:
             p=previous[x["base"]]
             atomic(p,json.dumps(dict(active=x["target"],previous=x["active"],switched_at=time.time(),backup=str(state))).encode(),0o600)
