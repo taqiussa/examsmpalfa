@@ -6,7 +6,7 @@ use axum::{
 use serde::Serialize;
 use sqlx::MySqlPool;
 
-use crate::utils::{page_context::PageContext, render::render, tahun::data_tahun};
+use crate::utils::{page_context::PageContext, render::render};
 
 use super::{
     HasilRow, ProgressFilter, TokenRow, UjianDetailRow, UjianOption, fetch_ujian_options,
@@ -46,7 +46,7 @@ pub async fn ujian_progress(
         filter.ujian_id, filter.tahun, filter.mata_pelajaran_id
     );
 
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let lab_kode = lab_kode_atau_default(filter.lab_kode.as_deref());
     let sesi = filter.sesi.filter(|v| (1..=4).contains(v)).unwrap_or(1);
     let gelombang = filter
@@ -296,7 +296,7 @@ pub async fn ujian_progress_active_panel(
         return Redirect::to("/progress-ujian").into_response();
     }
 
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let list_ujian = fetch_ujian_options(&db, &tahun).await;
     let active_ujian = list_ujian.iter().find(|u| u.is_active == 1).cloned();
 

@@ -106,6 +106,14 @@ pub async fn absensi_kelas_mark_all(
     Extension(db): Extension<MySqlPool>,
     Form(filter): Form<AbsensiFilter>,
 ) -> axum::response::Response {
+    if filter.semester.is_some_and(|s| !matches!(s, 1 | 2))
+        || filter
+            .tahun
+            .as_deref()
+            .is_some_and(|y| crate::utils::tahun::normalize_year(y).is_none())
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let (tahun, semester, kelas_id, tanggal, jam) = normalize_filter(filter);
 
     if !is_htmx {
@@ -183,9 +191,12 @@ pub async fn absensi_kelas_update(
     Extension(db): Extension<MySqlPool>,
     Form(payload): Form<AbsensiUpdateForm>,
 ) -> axum::response::Response {
-    if !is_htmx {
+    if !is_htmx || !matches!(payload.semester, 1 | 2) {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    let Some(tahun) = crate::utils::tahun::normalize_year(&payload.tahun) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
 
     if let Some(absensi_id) = payload.absensi_id.filter(|id| *id > 0) {
         let _ = sqlx::query(
@@ -207,7 +218,7 @@ pub async fn absensi_kelas_update(
             "#
         )
         .bind(&payload.tanggal)
-        .bind(&payload.tahun)
+        .bind(&tahun)
         .bind(payload.semester)
         .bind(&payload.jam)
         .bind(payload.kelas_id)
@@ -229,8 +240,11 @@ pub async fn absensi_kelas_update(
 }
 
 fn normalize_filter(filter: AbsensiFilter) -> (String, i32, i32, String, String) {
-    let tahun = filter.tahun.unwrap_or_else(data_tahun);
-    let semester = filter.semester.unwrap_or_else(data_semester);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun);
+    let semester = filter
+        .semester
+        .filter(|s| matches!(s, 1 | 2))
+        .unwrap_or_else(data_semester);
     let kelas_id = filter.kelas_id.unwrap_or(0);
     let tanggal = filter
         .tanggal

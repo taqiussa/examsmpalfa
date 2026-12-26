@@ -35,7 +35,7 @@ mod tests {
         unsafe { std::env::set_var("DATABASE_URL", &test_db.db_url) };
 
         let pool = connect().await;
-        let result: i32 = sqlx::query_scalar!("SELECT 1")
+        let result: i32 = sqlx::query_scalar("SELECT 1")
             .fetch_one(&pool)
             .await
             .unwrap();

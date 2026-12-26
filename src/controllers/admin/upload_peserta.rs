@@ -469,6 +469,8 @@ fn parse_excel_rows(bytes: &[u8]) -> Result<Vec<UploadedPesertaRow>, String> {
         }
 
         let tahun = get_required_string(row, &header_map, "tahun", row_index + 2)?;
+        let tahun = crate::utils::tahun::normalize_year(&tahun)
+            .ok_or_else(|| format!("Baris {}: tahun tidak valid", row_index + 2))?;
         let nis = get_required_string(row, &header_map, "nis", row_index + 2)?;
         let kelas_id = get_required_i64(row, &header_map, "kelas_id", row_index + 2)?;
         let lab_kode = parse_lab_code(
@@ -618,7 +620,10 @@ mod tests {
         let parsed = parse_excel_rows(&bytes).expect("draft should match upload format");
 
         assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].tahun, example.tahun);
+        assert_eq!(
+            parsed[0].tahun,
+            crate::utils::tahun::normalize_year(&example.tahun).unwrap()
+        );
         assert_eq!(parsed[0].nis, example.nis);
         assert_eq!(parsed[0].kelas_id, example.kelas_id);
         assert_eq!(parsed[0].lab_kode, example.lab_kode);

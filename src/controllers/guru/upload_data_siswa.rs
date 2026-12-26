@@ -23,7 +23,6 @@ use crate::{
 
 const MAX_FILE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMPORT_ROWS: usize = 2_000;
-const MAX_NIS: u32 = 16_777_215;
 const DEFAULT_PASSWORD: &str = "12345678";
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -54,10 +53,24 @@ struct RawStudentRow {
 struct ImportStudentRow {
     row_number: usize,
     name: String,
-    nis: u32,
+    #[serde(deserialize_with = "deserialize_nis")]
+    nis: String,
     kelas_id: i64,
     tingkat: i32,
     tahun: String,
+}
+
+fn deserialize_nis<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum LegacyOrText {
+        Text(String),
+        Numeric(u64),
+    }
+    Ok(match LegacyOrText::deserialize(deserializer)? {
+        LegacyOrText::Text(value) => value,
+        LegacyOrText::Numeric(value) => value.to_string(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,7 +121,7 @@ struct ImportFailure {
 #[derive(Serialize)]
 struct ImportFailureRow {
     row_number: usize,
-    nis: u32,
+    nis: String,
     name: String,
     error: String,
 }
@@ -155,12 +168,14 @@ pub async fn download_draft_data_siswa(
             .into_response();
     }
 
-    let used_nis = sqlx::query_scalar::<_, u32>("SELECT nis FROM user_siswa WHERE nis IS NOT NULL")
-        .fetch_all(&db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let used_nis = sqlx::query_scalar::<_, String>(
+        "SELECT CAST(nis AS CHAR) FROM user_siswa WHERE nis IS NOT NULL",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect::<HashSet<_>>();
 
     let bytes = match build_draft_xlsx(&kelas, &used_nis, &data_tahun()) {
         Ok(bytes) => bytes,
@@ -408,8 +423,8 @@ fn validate_rows(raw_rows: Vec<RawStudentRow>, kelas: &[KelasRef]) -> Validation
             }
         }
 
-        if let (Some(nis), Some(tahun)) = (nis, tahun.as_ref())
-            && !seen.insert((nis, tahun.clone()))
+        if let (Some(nis), Some(tahun)) = (nis.as_ref(), tahun.as_ref())
+            && !seen.insert((nis.clone(), tahun.clone()))
         {
             errors.push("kombinasi NIS dan tahun duplikat di dalam file".to_string());
         }
@@ -419,7 +434,7 @@ fn validate_rows(raw_rows: Vec<RawStudentRow>, kelas: &[KelasRef]) -> Validation
             valid_rows.push(ImportStudentRow {
                 row_number: raw.row_number,
                 name: name.clone(),
-                nis: nis.unwrap(),
+                nis: nis.clone().unwrap(),
                 kelas_id: kelas_id.unwrap(),
                 tingkat: tingkat.unwrap(),
                 tahun: tahun.clone().unwrap(),
@@ -449,29 +464,19 @@ fn validate_rows(raw_rows: Vec<RawStudentRow>, kelas: &[KelasRef]) -> Validation
     }
 }
 
-fn parse_nis(value: &str, errors: &mut Vec<String>) -> Option<u32> {
-    if value.is_empty() {
-        errors.push("nis wajib diisi".to_string());
-        return None;
-    }
-    if !value.chars().all(|character| character.is_ascii_digit()) {
-        errors.push("nis harus berupa angka".to_string());
-        return None;
-    }
-    if value.len() > 1 && value.starts_with('0') {
+fn parse_nis(value: &str, errors: &mut Vec<String>) -> Option<String> {
+    if !crate::utils::schema::valid_nis(value) {
         errors.push(
-            "nis tidak boleh diawali 0 karena schema database menyimpan NIS sebagai angka"
-                .to_string(),
+            if value.starts_with('0') && !crate::utils::schema::canonical() {
+                "nis tidak boleh diawali 0 sebelum migrasi schema".to_string()
+            } else {
+                "nis harus berupa angka positif sesuai skema database (maksimal 30 digit)"
+                    .to_string()
+            },
         );
         return None;
     }
-    match value.parse::<u32>() {
-        Ok(nis) if (1..=MAX_NIS).contains(&nis) => Some(nis),
-        _ => {
-            errors.push(format!("nis harus berada pada rentang 1 sampai {MAX_NIS}"));
-            None
-        }
-    }
+    Some(value.to_owned())
 }
 
 fn parse_positive_i64(value: &str, label: &str, errors: &mut Vec<String>) -> Option<i64> {
@@ -499,23 +504,8 @@ fn parse_positive_i32(value: &str, label: &str, errors: &mut Vec<String>) -> Opt
 }
 
 fn normalize_tahun(value: &str) -> Result<String, String> {
-    if value.is_empty() {
-        return Err("tahun wajib diisi".to_string());
-    }
-    let parts = value.split('/').map(str::trim).collect::<Vec<_>>();
-    if parts.len() != 2 {
-        return Err("tahun harus berformat YYYY / YYYY".to_string());
-    }
-    let start = parts[0]
-        .parse::<i32>()
-        .map_err(|_| "tahun harus berformat YYYY / YYYY".to_string())?;
-    let end = parts[1]
-        .parse::<i32>()
-        .map_err(|_| "tahun harus berformat YYYY / YYYY".to_string())?;
-    if parts[0].len() != 4 || parts[1].len() != 4 || end != start + 1 {
-        return Err("tahun harus berformat YYYY / YYYY dan berurutan".to_string());
-    }
-    Ok(format!("{start} / {end}"))
+    crate::utils::tahun::normalize_year(value)
+        .ok_or_else(|| "tahun harus berformat YYYY/YYYY dan berurutan".to_string())
 }
 
 async fn load_kelas(db: &MySqlPool) -> Vec<KelasRef> {
@@ -585,19 +575,20 @@ async fn execute_import_transaction(
     rows: &[ImportStudentRow],
     password_hash: &str,
 ) -> Result<ImportSummary, ImportFailure> {
-    let mut existing_users =
-        sqlx::query_scalar::<_, u32>("SELECT nis FROM user_siswa WHERE nis IS NOT NULL")
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(|error| {
-                eprintln!("ERROR import existing users query: {error:?}");
-                ImportFailure::general("Gagal membaca data pengguna existing.")
-            })?
-            .into_iter()
-            .collect::<HashSet<_>>();
+    let mut existing_users = sqlx::query_scalar::<_, String>(
+        "SELECT CAST(nis AS CHAR) FROM user_siswa WHERE nis IS NOT NULL",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| {
+        eprintln!("ERROR import existing users query: {error:?}");
+        ImportFailure::general("Gagal membaca data pengguna existing.")
+    })?
+    .into_iter()
+    .collect::<HashSet<_>>();
 
-    let existing_student_rows = sqlx::query_as::<_, (u64, u32, String)>(
-        "SELECT id, nis, CAST(tahun AS CHAR) FROM siswas WHERE nis IS NOT NULL FOR UPDATE",
+    let existing_student_rows = sqlx::query_as::<_, (u64, String, String)>(
+        "SELECT id, CAST(nis AS CHAR), CAST(tahun AS CHAR) FROM siswas WHERE nis IS NOT NULL FOR UPDATE",
     )
     .fetch_all(&mut **tx)
     .await
@@ -632,7 +623,7 @@ async fn execute_import_transaction(
             "#,
         )
         .bind(&row.name)
-        .bind(row.nis)
+        .bind(&row.nis)
         .bind(password_hash)
         .execute(&mut **tx)
         .await
@@ -648,10 +639,10 @@ async fn execute_import_transaction(
             summary.user_diperbarui += 1;
         } else {
             summary.user_baru += 1;
-            existing_users.insert(row.nis);
+            existing_users.insert(row.nis.clone());
         }
 
-        let student_key = (row.nis, row.tahun.clone());
+        let student_key = (row.nis.clone(), row.tahun.clone());
         if let Some(student_id) = existing_students.get(&student_key).copied() {
             sqlx::query(
                 r#"
@@ -681,7 +672,7 @@ async fn execute_import_transaction(
                 VALUES (?, ?, ?, ?, NOW(), NOW())
                 "#,
             )
-            .bind(row.nis)
+            .bind(&row.nis)
             .bind(row.kelas_id)
             .bind(row.tingkat)
             .bind(&row.tahun)
@@ -774,7 +765,7 @@ fn render_import_failure(
             "error_row",
             &ImportFailureRow {
                 row_number: row.row_number,
-                nis: row.nis,
+                nis: row.nis.clone(),
                 name: row.name.clone(),
                 error: failure.message.clone(),
             },
@@ -790,11 +781,11 @@ fn render_import_failure(
 
 fn build_draft_xlsx(
     kelas: &[KelasRef],
-    used_nis: &HashSet<u32>,
+    used_nis: &HashSet<String>,
     tahun: &str,
 ) -> Result<Vec<u8>, zip::result::ZipError> {
     let mut first_nis = 9_000_000 + (Uuid::new_v4().as_u128() % 6_000_000) as u32;
-    while used_nis.contains(&first_nis) {
+    while used_nis.contains(&first_nis.to_string()) {
         first_nis = if first_nis >= 14_999_999 {
             9_000_000
         } else {
@@ -802,7 +793,7 @@ fn build_draft_xlsx(
         };
     }
     let mut second_nis = first_nis + 1;
-    while used_nis.contains(&second_nis) || second_nis == first_nis {
+    while used_nis.contains(&second_nis.to_string()) || second_nis == first_nis {
         second_nis = if second_nis >= 14_999_999 {
             9_000_000
         } else {
@@ -1099,19 +1090,24 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("tidak sesuai"))
         );
-        assert!(
-            validation.preview[3]
-                .errors
-                .iter()
-                .any(|e| e.contains("diawali 0"))
+        assert_eq!(
+            validation.preview[3].valid,
+            crate::utils::schema::canonical()
         );
-        assert!(validation.valid_rows.is_empty());
+        assert_eq!(
+            validation.valid_rows.len(),
+            usize::from(crate::utils::schema::canonical())
+        );
     }
 
     #[test]
     fn draft_contains_real_class_reference_and_only_dummy_identity() {
         let classes = kelas_fixture();
-        let actual_nis = HashSet::from([9_000_000_u32, 9_000_001_u32, 9_000_002_u32]);
+        let actual_nis = HashSet::from([
+            "9000000".to_string(),
+            "9000001".to_string(),
+            "9000002".to_string(),
+        ]);
         let bytes = build_draft_xlsx(&classes, &actual_nis, "2026 / 2027").unwrap();
         let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes.clone())).unwrap();
 
@@ -1122,9 +1118,7 @@ mod tests {
             data.get((1, 0)),
             Some(&Data::String("Contoh Siswa A".to_string()))
         );
-        let dummy_nis = super::cell_to_string(data.get((1, 1)).unwrap())
-            .parse::<u32>()
-            .unwrap();
+        let dummy_nis = super::cell_to_string(data.get((1, 1)).unwrap());
         assert!(!actual_nis.contains(&dummy_nis));
 
         let reference = workbook.worksheet_range("Referensi Kelas").unwrap();
@@ -1203,7 +1197,7 @@ mod tests {
             ImportStudentRow {
                 row_number: 2,
                 name: "Nama Siswa Diperbarui".to_string(),
-                nis: seed.nis.parse().unwrap(),
+                nis: seed.nis.clone(),
                 kelas_id: kelas_baru,
                 tingkat: 8,
                 tahun: seed.tahun.clone(),
@@ -1211,7 +1205,12 @@ mod tests {
             ImportStudentRow {
                 row_number: 3,
                 name: "Siswa Baru".to_string(),
-                nis: 2_699_001,
+                nis: if crate::utils::schema::canonical() {
+                    "02699001"
+                } else {
+                    "2699001"
+                }
+                .into(),
                 kelas_id: seed.kelas_id,
                 tingkat: 7,
                 tahun: seed.tahun.clone(),
@@ -1234,12 +1233,12 @@ mod tests {
         assert_eq!(existing.0, "Nama Siswa Diperbarui");
         assert_eq!(existing.1, old_password);
 
-        let new_user: (i64, String) = sqlx::query_as(
-            "SELECT CAST(id AS SIGNED), password FROM user_siswa WHERE nis = 2699001",
-        )
-        .fetch_one(&test_db.pool)
-        .await
-        .unwrap();
+        let new_user: (i64, String) =
+            sqlx::query_as("SELECT CAST(id AS SIGNED), password FROM user_siswa WHERE nis = ?")
+                .bind(&rows[1].nis)
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
         assert!(verify("12345678", &new_user.1).unwrap());
         let role_count: i64 = sqlx::query_scalar(
             r#"
@@ -1271,7 +1270,8 @@ mod tests {
         assert_eq!(second_summary.siswa_baru, 0);
         assert_eq!(second_summary.siswa_diperbarui, 2);
         let student_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM siswas WHERE nis = 2699001 AND tahun = ?")
+            sqlx::query_scalar("SELECT COUNT(*) FROM siswas WHERE nis = ? AND tahun = ?")
+                .bind(&rows[1].nis)
                 .bind(&seed.tahun)
                 .fetch_one(&test_db.pool)
                 .await
@@ -1305,7 +1305,7 @@ mod tests {
             &[ImportStudentRow {
                 row_number: 2,
                 name: "Harus Rollback".to_string(),
-                nis: 2_699_099,
+                nis: "2699099".into(),
                 kelas_id: seed.kelas_id,
                 tingkat: 7,
                 tahun: seed.tahun,

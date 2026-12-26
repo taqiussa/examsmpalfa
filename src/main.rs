@@ -25,6 +25,9 @@ async fn main() {
     // Database
     // =========================
     let db = config::database::connect().await;
+    utils::schema::detect(&db)
+        .await
+        .expect("Cannot determine shared DB schema cutover mode");
     let expiration_db = db.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));

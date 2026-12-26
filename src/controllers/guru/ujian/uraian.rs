@@ -8,9 +8,7 @@ use serde::Serialize;
 use sqlx::MySqlPool;
 use tera::Context;
 
-use crate::utils::{
-    list_kelas::list_kelas, page_context::PageContext, render::render, tahun::data_tahun,
-};
+use crate::utils::{list_kelas::list_kelas, page_context::PageContext, render::render};
 
 use super::{
     MapelOption, UraianFilter, UraianJawabanRow, UraianScoreForm, fetch_mapel_options, flash_error,
@@ -33,7 +31,7 @@ pub async fn ujian_uraian_review(
     Query(filter): Query<UraianFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> Html<String> {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let list_kelas = list_kelas(&db).await.unwrap_or_default();
     let list_mapel = fetch_mapel_options(&db).await;
 
@@ -60,14 +58,14 @@ pub async fn ujian_uraian_table(
             "/review-uraian?kelas_id={}&mata_pelajaran_id={}&tahun={}",
             filter.kelas_id.unwrap_or(0),
             filter.mata_pelajaran_id.unwrap_or(0),
-            filter.tahun.clone().unwrap_or_else(data_tahun)
+            crate::utils::tahun::filter_year(filter.tahun.clone())
         );
         return Redirect::to(&url).into_response();
     }
 
     let kelas_id = filter.kelas_id.unwrap_or(0);
     let mata_pelajaran_id = filter.mata_pelajaran_id.unwrap_or(0);
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let mut list: Vec<UraianJawabanRow> = Vec::new();
 
     if mata_pelajaran_id > 0 {

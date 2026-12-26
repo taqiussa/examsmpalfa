@@ -23,7 +23,6 @@ use crate::{
         page_context::PageContext,
         render::render,
         semester::data_semester,
-        tahun::data_tahun,
     },
 };
 
@@ -145,7 +144,7 @@ enum SyncStatus {
 #[derive(Clone, Debug, Serialize)]
 struct PreviewRow {
     nis: String,
-    nis_numeric: Option<u32>,
+    nis_key: Option<String>,
     nama: Option<String>,
     kelas: Option<String>,
     total_benar: Option<f64>,
@@ -177,7 +176,7 @@ struct PreviewData {
 
 #[derive(sqlx::FromRow)]
 struct ExistingScore {
-    nis: u32,
+    nis: String,
     nilai: Option<i32>,
     record_count: i64,
 }
@@ -200,7 +199,7 @@ struct SourceUjian {
 
 #[derive(sqlx::FromRow)]
 struct RaporScore {
-    nis: u32,
+    nis: String,
     total_nilai: i64,
 }
 
@@ -209,7 +208,7 @@ pub async fn sinkron_penilaian_page(
     Query(filter): Query<SinkronFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> Html<String> {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let semester = filter.semester.unwrap_or_else(|| data_semester() as u8);
     let mata_pelajaran_id = filter.mata_pelajaran_id.unwrap_or(0);
     let list_ujian = fetch_sinkron_ujian_options(&db).await;
@@ -276,7 +275,7 @@ pub async fn sinkron_reference_options(
     Query(filter): Query<SinkronFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> Html<String> {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let semester = filter.semester.unwrap_or_else(|| data_semester() as u8);
     let references = fetch_reference_data(&db, &filter, &tahun, semester).await;
 
@@ -434,7 +433,7 @@ pub async fn sinkron_execute(
             FOR UPDATE
             "#,
         )
-        .bind(row.nis_numeric)
+        .bind(row.nis_key.as_deref())
         .bind(&validated.tahun)
         .bind(validated.semester.to_string())
         .bind(validated.kelas_id)
@@ -479,7 +478,7 @@ pub async fn sinkron_execute(
                 updated_at = NOW()
             "#,
         )
-        .bind(row.nis_numeric)
+        .bind(row.nis_key.as_deref())
         .bind(&validated.tahun)
         .bind(validated.semester.to_string())
         .bind(validated.kelas_id)
@@ -553,14 +552,14 @@ async fn recalculate_nilai_rapors(
 ) -> Result<(), sqlx::Error> {
     let scores = sqlx::query_as::<_, RaporScore>(
         r#"
-        SELECT s.nis, CAST(COALESCE(SUM(p.nilai), 0) AS SIGNED) AS total_nilai
+        SELECT CAST(s.nis AS CHAR) AS nis, CAST(COALESCE(SUM(p.nilai), 0) AS SIGNED) AS total_nilai
         FROM siswas s
         LEFT JOIN penilaians p
           ON p.nis = s.nis
          AND p.tahun = ?
          AND p.semester = ?
          AND p.mata_pelajaran_id = ?
-        WHERE s.tahun = ? AND s.kelas_id = ?
+        WHERE s.tahun = ? AND s.kelas_id = ? AND s.nis IS NOT NULL
         GROUP BY s.nis
         FOR UPDATE
         "#,
@@ -609,10 +608,8 @@ async fn build_preview(
     let tahun = filter
         .tahun
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_bad_request("Tahun akademik wajib dipilih.")?
-        .to_string();
+        .and_then(crate::utils::tahun::normalize_year)
+        .ok_or_bad_request("Tahun akademik wajib dipilih dan valid.")?;
     let semester = filter
         .semester
         .filter(|value| matches!(value, 1 | 2))
@@ -667,10 +664,10 @@ async fn build_preview(
     .await;
     let existing = sqlx::query_as::<_, ExistingScore>(
         r#"
-        SELECT nis, MAX(nilai) AS nilai, COUNT(*) AS record_count
+        SELECT CAST(nis AS CHAR) AS nis, MAX(nilai) AS nilai, COUNT(*) AS record_count
         FROM penilaians
         WHERE tahun = ? AND semester = ? AND kelas_id = ?
-          AND mata_pelajaran_id = ? AND kategori_nilai_id = ? AND jenis_penilaian_id = ?
+          AND mata_pelajaran_id = ? AND kategori_nilai_id = ? AND jenis_penilaian_id = ? AND nis IS NOT NULL
         GROUP BY nis
         "#,
     )
@@ -691,15 +688,19 @@ async fn build_preview(
     let mut seen_nis = HashSet::new();
     let mut rows = Vec::with_capacity(source_rows.len());
     for source in source_rows {
-        let nis_numeric = parse_nis(&source.nis);
-        let duplicate_student = nis_numeric.is_some_and(|nis| !seen_nis.insert(nis));
-        let target = nis_numeric.and_then(|nis| existing_map.get(&nis).copied());
+        let nis_key = parse_nis(&source.nis);
+        let duplicate_student = nis_key
+            .as_ref()
+            .is_some_and(|nis| !seen_nis.insert(nis.clone()));
+        let target = nis_key
+            .as_ref()
+            .and_then(|nis| existing_map.get(nis).copied());
         let (nilai_target, target_count) = target.unwrap_or((None, 0));
         let (nilai_sync, mut status, mut alasan) = score_for_sync(source.total_nilai);
 
-        if nis_numeric.is_none() {
+        if nis_key.is_none() {
             status = SyncStatus::Skipped;
-            alasan = Some("NIS tidak kompatibel dengan kolom numeric target.".into());
+            alasan = Some("NIS tidak valid untuk skema target.".into());
         } else if duplicate_student || target_count > 1 {
             status = SyncStatus::Conflict;
             alasan = Some(
@@ -720,7 +721,7 @@ async fn build_preview(
 
         rows.push(PreviewRow {
             nis: source.nis,
-            nis_numeric,
+            nis_key,
             nama: source.nama,
             kelas: source.kelas,
             total_benar: source.total_benar,
@@ -776,12 +777,9 @@ fn score_for_sync(score: Option<f64>) -> (Option<i32>, SyncStatus, Option<String
     (Some(score as i32), SyncStatus::Insert, None)
 }
 
-fn parse_nis(nis: &str) -> Option<u32> {
+fn parse_nis(nis: &str) -> Option<String> {
     let trimmed = nis.trim();
-    (!trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()))
-        .then(|| trimmed.parse::<u32>().ok())
-        .flatten()
-        .filter(|value| *value <= 0x00ff_ffff)
+    crate::utils::schema::valid_nis(trimmed).then(|| trimmed.to_owned())
 }
 
 fn summarize(rows: &[PreviewRow]) -> PreviewSummary {
@@ -818,7 +816,9 @@ async fn fetch_class_level(db: &MySqlPool, kelas_id: i64) -> Result<u8, String> 
     level
         .trim()
         .parse::<u8>()
-        .map_err(|_| "Tingkat kelas tidak valid.".to_string())
+        .ok()
+        .filter(|n| (7..=9).contains(n))
+        .ok_or_else(|| "Tingkat kelas tidak valid.".to_string())
 }
 
 async fn fetch_sinkron_ujian_options(db: &MySqlPool) -> Vec<SinkronUjianOption> {
@@ -1144,9 +1144,15 @@ mod tests {
 
     #[test]
     fn nis_validation_preserves_display_but_resolves_numeric_target() {
-        assert_eq!(parse_nis("00123"), Some(123));
+        assert_eq!(
+            parse_nis("00123"),
+            crate::utils::schema::canonical().then(|| "00123".to_string())
+        );
         assert_eq!(parse_nis("12A3"), None);
-        assert_eq!(parse_nis("16777216"), None);
+        assert_eq!(
+            parse_nis("16777216"),
+            crate::utils::schema::canonical().then(|| "16777216".to_string())
+        );
     }
 
     #[test]
@@ -1161,7 +1167,7 @@ mod tests {
             .into_iter()
             .map(|status| PreviewRow {
                 nis: "1".into(),
-                nis_numeric: Some(1),
+                nis_key: Some("1".into()),
                 nama: None,
                 kelas: None,
                 total_benar: None,
@@ -1318,7 +1324,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO penilaians (nis, tahun, semester, kelas_id, mata_pelajaran_id, kategori_nilai_id, jenis_penilaian_id, nilai) VALUES (?, ?, '1', ?, ?, ?, ?, ?)",
         )
-        .bind(seed.nis.parse::<u32>().unwrap())
+        .bind(&seed.nis)
         .bind(&seed.tahun)
         .bind(filter.kelas_id)
         .bind(filter.mata_pelajaran_id)
@@ -1343,6 +1349,73 @@ mod tests {
             tera: crate::test_support::build_test_tera(),
             uri: Uri::from_static("/sinkron-penilaian"),
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn real_router_sync_preserves_student_identifier_and_role_guard() {
+        use axum::{Router, body::Body, http::Request};
+        use tower::ServiceExt;
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let f = seed_sync_context(&test_db.pool, &seed, 83.0).await;
+        let app = Router::new()
+            .merge(crate::routes::web_routes::web_routes())
+            .layer(Extension(test_db.pool.clone()))
+            .layer(Extension(crate::test_support::build_test_tera()));
+        // Both space variants must map to the configured DB representation.
+        let form = serde_urlencoded::to_string([
+            ("tahun", seed.tahun.replace(' ', "")),
+            ("semester", "1".into()),
+            ("kelas_id", f.kelas_id.unwrap().to_string()),
+            (
+                "mata_pelajaran_id",
+                f.mata_pelajaran_id.unwrap().to_string(),
+            ),
+            ("ujian_id", f.ujian_id.unwrap().to_string()),
+            (
+                "kategori_nilai_id",
+                f.kategori_nilai_id.unwrap().to_string(),
+            ),
+            (
+                "jenis_penilaian_id",
+                f.jenis_penilaian_id.unwrap().to_string(),
+            ),
+        ])
+        .unwrap();
+        for (id, expected) in [
+            (seed.guru_id, StatusCode::FORBIDDEN),
+            (seed.admin_id, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/sinkron-penilaian/sync")
+                        .header("cookie", format!("auth_identity=web.{id}"))
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let score: (String, i32) = sqlx::query_as("SELECT CAST(nis AS CHAR),nilai FROM penilaians")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(score, (seed.nis.clone(), 83));
+        let rapor: (String, i32) =
+            sqlx::query_as("SELECT CAST(nis AS CHAR),nilai FROM nilai_rapors")
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rapor, (seed.nis, 83));
+        test_db.teardown().await;
     }
 
     #[tokio::test]
@@ -1561,7 +1634,12 @@ mod tests {
         assert_eq!(fetch_class_level(&test_db.pool, kelas_8).await, Ok(8));
         assert_eq!(fetch_class_level(&test_db.pool, kelas_9).await, Ok(9));
 
-        sqlx::query("UPDATE kelas SET tingkat = 'tidak-valid' WHERE id = ?")
+        sqlx::query("UPDATE kelas SET tingkat = ? WHERE id = ?")
+            .bind(if crate::utils::schema::canonical() {
+                "0"
+            } else {
+                "tidak-valid"
+            })
             .bind(kelas_9)
             .execute(&test_db.pool)
             .await
@@ -1620,13 +1698,14 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let stored: (u64, i32, u32, i64) =
-            sqlx::query_as("SELECT id, nilai, nis, COUNT(*) OVER () FROM penilaians LIMIT 1")
-                .fetch_one(&test_db.pool)
-                .await
-                .unwrap();
+        let stored: (u64, i32, String, i64) = sqlx::query_as(
+            "SELECT id, nilai, CAST(nis AS CHAR), COUNT(*) OVER () FROM penilaians LIMIT 1",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
         assert_eq!(stored.1, 80);
-        assert_eq!(stored.2, seed.nis.parse::<u32>().unwrap());
+        assert_eq!(stored.2, seed.nis);
         assert_eq!(stored.3, 1);
 
         sqlx::query(
@@ -1935,7 +2014,7 @@ mod tests {
         .await;
 
         let rows: Vec<(String, i64, i64, i32)> = sqlx::query_as(
-            "SELECT semester, CAST(kategori_nilai_id AS SIGNED), CAST(jenis_penilaian_id AS SIGNED), nilai FROM penilaians ORDER BY semester",
+            "SELECT CAST(semester AS CHAR), CAST(kategori_nilai_id AS SIGNED), CAST(jenis_penilaian_id AS SIGNED), nilai FROM penilaians ORDER BY semester",
         )
         .fetch_all(&test_db.pool)
         .await
@@ -1971,7 +2050,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO penilaians (nis,tahun,semester,kelas_id,mata_pelajaran_id,kategori_nilai_id,jenis_penilaian_id,nilai) VALUES (?,?,?,?,?,?,?,70)",
             )
-            .bind(seed.nis.parse::<u32>().unwrap())
+            .bind(&seed.nis)
             .bind(&seed.tahun)
             .bind("1")
             .bind(filter.kelas_id)

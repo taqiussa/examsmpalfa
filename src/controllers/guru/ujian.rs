@@ -383,7 +383,7 @@ pub async fn ujian_table(
     Query(filter): Query<UjianFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> axum::response::Response {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let search = filter.search.clone().unwrap_or_default();
 
     if !is_htmx {
@@ -469,7 +469,8 @@ pub async fn ujian_store(
     if form.title.trim().is_empty() {
         errors.insert("title".to_string(), "Judul ujian wajib diisi".to_string());
     }
-    if form.tahun.trim().is_empty() {
+    let tahun_normal = crate::utils::tahun::normalize_year(&form.tahun);
+    if tahun_normal.is_none() {
         errors.insert(
             "tahun".to_string(),
             "Tahun ajaran wajib dipilih".to_string(),
@@ -508,7 +509,7 @@ pub async fn ujian_store(
         "#,
     )
     .bind(form.mata_pelajaran_id)
-    .bind(&form.tahun)
+    .bind(tahun_normal.unwrap())
     .bind(&form.title)
     .bind(&form.description)
     .bind(&form.tanggal)
@@ -777,7 +778,7 @@ pub async fn ujian_generate_token(
         return Redirect::to(&format!("/ujian/{}", ujian_id)).into_response();
     }
 
-    let tahun = form.tahun.trim().to_string();
+    let tahun = crate::utils::tahun::normalize_year(&form.tahun).unwrap_or_default();
     let lab_kode = form.lab_kode.trim().to_string();
     let sesi = form.sesi;
     let gelombang = form.gelombang;

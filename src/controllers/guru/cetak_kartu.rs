@@ -64,7 +64,8 @@ pub async fn cetak_kartu_print(
     Query(filter): Query<CetakKartuFilter>,
     Extension(db): Extension<MySqlPool>,
 ) -> Result<Html<String>, StatusCode> {
-    let tahun = filter.tahun.trim();
+    let tahun_normal = crate::utils::tahun::normalize_year(&filter.tahun).unwrap_or_default();
+    let tahun = tahun_normal.as_str();
     let nama_ujian = filter.nama_ujian.trim();
 
     if tahun.is_empty() || nama_ujian.is_empty() || filter.kelas_id == 0 {

@@ -10,9 +10,7 @@ use sqlx::MySqlPool;
 use tera::Context;
 
 use crate::controllers::guru::absensi_kelas::Htmx;
-use crate::utils::{
-    list_kelas::list_kelas, page_context::PageContext, render::render, tahun::data_tahun,
-};
+use crate::utils::{list_kelas::list_kelas, page_context::PageContext, render::render};
 
 use super::{MapelOption, NilaiFilter, NilaiKelasRow, fetch_mapel_options};
 
@@ -80,7 +78,7 @@ pub async fn nilai_kelas_mapel_page(
 ) -> Html<String> {
     let list_kelas = list_kelas(&db).await.unwrap_or_default();
     let list_mapel = fetch_mapel_options(&db).await;
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let mata_pelajaran_id = filter.mata_pelajaran_id.unwrap_or(0);
     let list_ujian = fetch_ujian_options(&db, mata_pelajaran_id, &tahun).await;
     let ujian_id = selected_ujian_id(filter.ujian_id, &list_ujian).unwrap_or(0);
@@ -109,7 +107,7 @@ pub async fn nilai_ujian_options(
     Query(filter): Query<NilaiFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> Html<String> {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let list_ujian = fetch_ujian_options(&db, filter.mata_pelajaran_id.unwrap_or(0), &tahun).await;
     let ujian_id = selected_ujian_id(filter.ujian_id, &list_ujian).unwrap_or(0);
     let mut tera_ctx = Context::new();
@@ -140,14 +138,14 @@ pub async fn nilai_kelas_mapel_table(
             filter.kelas_id.unwrap_or(0),
             filter.mata_pelajaran_id.unwrap_or(0),
             filter.ujian_id.unwrap_or(0),
-            filter.tahun.clone().unwrap_or_else(data_tahun)
+            crate::utils::tahun::filter_year(filter.tahun.clone())
         );
         return Redirect::to(&url).into_response();
     }
 
     let kelas_id = filter.kelas_id.unwrap_or(0);
     let mata_pelajaran_id = filter.mata_pelajaran_id.unwrap_or(0);
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let ujian_id = match validated_ujian_id(&db, filter.ujian_id, mata_pelajaran_id, &tahun).await {
         Ok(ujian_id) => ujian_id,
         Err(StatusCode::BAD_REQUEST) => None,
@@ -179,7 +177,7 @@ pub async fn nilai_kelas_mapel_export(
     }
 
     let mata_pelajaran_id = filter.mata_pelajaran_id.unwrap_or(0);
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let ujian_id = match validated_ujian_id(&db, filter.ujian_id, mata_pelajaran_id, &tahun).await {
         Ok(ujian_id) => ujian_id,
         Err(status) => return status.into_response(),
@@ -204,7 +202,7 @@ pub async fn nilai_kelas_mapel_export_jawaban(
             .into_response();
     }
 
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let ujian_id = match validated_ujian_id(&db, filter.ujian_id, mata_pelajaran_id, &tahun).await {
         Ok(ujian_id) => ujian_id,
         Err(status) => return status.into_response(),

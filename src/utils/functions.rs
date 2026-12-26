@@ -33,7 +33,7 @@ impl Function for TahunOptions {
 
         for y in start..=current_start {
             options.push(json!({
-                "value": format!("{} / {}", y, y + 1),
+                "value": crate::utils::tahun::format_year(y,y+1),
                 "label": format!("{} / {}", y, y + 1)
             }));
         }
@@ -64,7 +64,10 @@ mod tests {
 
         let last = arr.last().unwrap();
         let value = last.get("value").and_then(|v| v.as_str()).unwrap();
-        assert_eq!(value, format!("{} / {}", current_start, current_start + 1));
+        assert_eq!(
+            value,
+            crate::utils::tahun::format_year(current_start, current_start + 1)
+        );
     }
 
     #[test]

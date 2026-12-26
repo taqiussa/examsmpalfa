@@ -7,3 +7,5 @@ pub mod route_matcher;
 pub mod semester;
 pub mod tahun;
 pub mod vite;
+
+pub mod schema;

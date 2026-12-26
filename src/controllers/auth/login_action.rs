@@ -36,11 +36,11 @@ pub async fn login_action(
 ) -> impl IntoResponse {
     let username = payload.username.trim();
     let identity = if username.chars().all(|c| c.is_ascii_digit()) {
-        let Ok(nis) = username.parse::<u32>() else {
+        if username.is_empty() || username.len() > 30 {
             return invalid_credentials();
-        };
+        }
         match sqlx::query_as::<_, User>("SELECT id, password FROM user_siswa WHERE nis = ? LIMIT 1")
-            .bind(nis)
+            .bind(username)
             .fetch_optional(&db)
             .await
         {

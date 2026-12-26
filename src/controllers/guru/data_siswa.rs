@@ -16,7 +16,6 @@ use crate::{
 };
 
 const DEFAULT_PASSWORD: &str = "12345678";
-const MAX_NIS: u32 = 16_777_215;
 
 #[derive(Serialize, FromRow)]
 struct SiswaRow {
@@ -58,7 +57,7 @@ impl SiswaFilter {
         self.tahun
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .map(str::to_string)
+            .and_then(crate::utils::tahun::normalize_year)
             .unwrap_or_else(data_tahun)
     }
 }
@@ -490,17 +489,11 @@ fn normalize_and_validate(
     let jenis_kelamin = form.jenis_kelamin.trim().to_uppercase();
     let kelas_id = form.kelas_id.trim().parse::<i64>().ok();
     let mut errors = HashMap::new();
-    match nis.parse::<u32>() {
-        Ok(value)
-            if nis.chars().all(|character| character.is_ascii_digit())
-                && value > 0
-                && value <= MAX_NIS => {}
-        _ => {
-            errors.insert(
-                "nis".into(),
-                format!("NIS harus berupa angka 1 sampai {MAX_NIS}."),
-            );
-        }
+    if !crate::utils::schema::valid_nis(&nis) {
+        errors.insert(
+            "nis".into(),
+            "NIS harus berupa angka positif sesuai skema database (maksimal 30 digit).".into(),
+        );
     }
     if nama.is_empty() {
         errors.insert("nama".into(), "Nama siswa wajib diisi.".into());

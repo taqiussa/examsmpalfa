@@ -130,7 +130,12 @@ pub async fn seed_base_data(pool: &MySqlPool) -> SeedData {
         .await
         .unwrap();
 
-    let nis = "12345".to_string();
+    let nis = if crate::utils::schema::canonical() {
+        "00012345"
+    } else {
+        "12345"
+    }
+    .to_string();
     sqlx::query(
         r#"
         INSERT INTO user_siswa (name, password, nis, created_at, updated_at)
@@ -415,6 +420,28 @@ async fn init_schema(pool: &MySqlPool) {
     for statement in schema.split(';') {
         let sql = statement.trim();
         if !sql.is_empty() {
+            sqlx::query(sql).execute(pool).await.unwrap();
+        }
+    }
+
+    if crate::utils::schema::canonical() {
+        let target = [
+            "ALTER TABLE user_siswa MODIFY nis VARCHAR(30) NOT NULL",
+            "ALTER TABLE siswas MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY tingkat TINYINT UNSIGNED NOT NULL",
+            "ALTER TABLE kelas MODIFY tingkat TINYINT UNSIGNED NOT NULL",
+            "ALTER TABLE mata_pelajarans MODIFY id BIGINT UNSIGNED AUTO_INCREMENT",
+            "ALTER TABLE biodatas MODIFY nis VARCHAR(30) NOT NULL",
+            "ALTER TABLE orang_tuas MODIFY nis VARCHAR(30) NOT NULL",
+            "ALTER TABLE absensis MODIFY nis VARCHAR(30) NOT NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY kehadiran_id BIGINT UNSIGNED NOT NULL, MODIFY user_id BIGINT UNSIGNED NULL",
+            "ALTER TABLE ujians MODIFY tahun CHAR(9) NOT NULL",
+            "ALTER TABLE hasil_nilais MODIFY nis VARCHAR(30) NOT NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL",
+            "ALTER TABLE jenis_penilaians MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL",
+            "ALTER TABLE penilaian_rapors MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NULL, MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL, MODIFY jenis_penilaian_id BIGINT UNSIGNED NOT NULL",
+            "ALTER TABLE kunci_nilais MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL",
+            "ALTER TABLE penilaians MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL, MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL, MODIFY jenis_penilaian_id BIGINT UNSIGNED NOT NULL, MODIFY user_id BIGINT UNSIGNED NULL",
+            "ALTER TABLE nilai_rapors MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL",
+        ];
+        for sql in target {
             sqlx::query(sql).execute(pool).await.unwrap();
         }
     }

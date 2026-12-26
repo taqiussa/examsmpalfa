@@ -92,7 +92,7 @@ pub async fn status_peserta_table(
     Query(filter): Query<StatusPesertaFilter>,
     axum::Extension(db): axum::Extension<MySqlPool>,
 ) -> axum::response::Response {
-    let tahun = filter.tahun.clone().unwrap_or_else(data_tahun);
+    let tahun = crate::utils::tahun::filter_year(filter.tahun.clone());
     let lab_kode = lab_kode_atau_default(filter.lab_kode.as_deref());
     let sesi = filter.sesi.filter(|v| (1..=4).contains(v)).unwrap_or(1);
     let gelombang = filter

@@ -325,7 +325,7 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         assert!(response.headers().get("HX-Trigger").is_some());
 
-        let count: i64 = sqlx::query_scalar!("SELECT COUNT(*) FROM users WHERE username = 'baru'")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE username = 'baru'")
             .fetch_one(&test_db.pool)
             .await
             .unwrap_or(0);
@@ -357,13 +357,11 @@ mod tests {
 
         assert_eq!(response.status(), axum::http::StatusCode::OK);
 
-        let count: i64 = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM users WHERE id = ?",
-            seed.admin_id as i64
-        )
-        .fetch_one(&test_db.pool)
-        .await
-        .unwrap_or(0);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = ?")
+            .bind(seed.admin_id)
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap_or(0);
         assert_eq!(count, 0);
 
         test_db.teardown().await;

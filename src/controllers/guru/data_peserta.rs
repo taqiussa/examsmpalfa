@@ -71,7 +71,11 @@ pub async fn data_peserta(
     let list_tahun = load_tahun_options(&db).await;
 
     let data = DataPeserta {
-        tahun: filter.tahun.unwrap_or_default(),
+        tahun: filter
+            .tahun
+            .as_deref()
+            .and_then(crate::utils::tahun::normalize_year)
+            .unwrap_or_default(),
         gelombang: filter.gelombang.unwrap_or(0),
         lab_kode: filter.lab_kode.unwrap_or_default(),
         sesi: filter.sesi.unwrap_or(0),
@@ -87,7 +91,11 @@ pub async fn data_peserta_table(
     Query(filter): Query<DataPesertaFilter>,
     Extension(db): Extension<MySqlPool>,
 ) -> axum::response::Response {
-    let tahun = filter.tahun.unwrap_or_default();
+    let tahun = filter
+        .tahun
+        .as_deref()
+        .and_then(crate::utils::tahun::normalize_year)
+        .unwrap_or_default();
     let gelombang = filter.gelombang.unwrap_or(0);
     let lab_kode = filter.lab_kode.unwrap_or_default();
     let sesi = filter.sesi.unwrap_or(0);
