@@ -10,15 +10,15 @@ The SIAKAD Laravel repo owns the coordinated schema migration. Do not run old SQ
 | hasil_nilais | id, ujian_id signed BIGINT; nis VARCHAR(30) NOT NULL, mata_pelajaran_id unsigned BIGINT, tahun CHAR(9) NOT NULL; existing exact DECIMAL(5,2) results and unique key unchanged |
 | ujian_jawabans | internal signed BIGINT ids; nis VARCHAR(30) NOT NULL; existing scores, answer/status constraints preserved |
 | ujian_pengerjaans | internal signed BIGINT ids; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NULL, kelas_id BIGINT UNSIGNED NULL, session/gelombang unsigned tinyint NULL, existing status/deadline/total_nilai preserved |
-| ujian_pesertas | id signed BIGINT; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NOT NULL, kelas_id BIGINT UNSIGNED NULL, sesi/gelombang unsigned tinyint; legacy unique year/NIS/lab/session/group; planned shared migration strengthens uniqueness to year/NIS; group lookup index unchanged |
+| ujian_pesertas | id signed BIGINT; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NOT NULL, kelas_id BIGINT UNSIGNED NULL, sesi/gelombang unsigned tinyint; production unique year/NIS; prior full-schedule unique dropped; group lookup index unchanged |
 | ujian_tokens | id/ujian_id signed BIGINT; tahun CHAR(9) NULL; existing token and group data preserved |
 | ujian_soals, soals | existing signed BIGINT internal identifiers, uniqueness and foreign keys, question and grading columns unchanged |
 
 ## Global exam participant registry
 
-Each student has a single global assignment per academic year: `UNIQUE (tahun, nis)`. This constraint is owned by the coordinated SIAKAD migration, not an unattended SQLx migration. The previous unique key on year/NIS/lab/session/group becomes redundant; preserve the group lookup index. The existing duplicate rows require owner-approved reconciliation and a backup before constraint application. Do not remove or rewrite historical exam attempts, answers or results: `ujian_pengerjaans` independently stores its exam/token and original schedule, with no foreign key to `ujian_pesertas.id`.
+Each student has a single global assignment per academic year: `UNIQUE (tahun, nis)`. This constraint is owned by the coordinated SIAKAD migration, not an unattended SQLx migration. The previous unique key on year/NIS/lab/session/group becomes redundant; preserve the group lookup index. The owner-approved reconciliation removed 133 redundant assignment rows without matching exam attempts; verified backup and zero duplicate groups preceded the constraint application. Do not remove or rewrite historical exam attempts, answers or results: `ujian_pengerjaans` independently stores its exam/token and original schedule, with no foreign key to `ujian_pesertas.id`.
 
-Upload locks the matching academic record before reading the participant registry. Repeat uploads of the same class/lab/session/group are no-op; different schedules for a student in the spreadsheet or persisted registry return an Indonesian explanation rather than creating duplicates or silently moving the student. An invalid/conflicting batch is rolled back. The database annual unique key supplies the final race and alternate-writer guard after cutover.
+Upload locks the matching academic record before reading the participant registry. Repeat uploads of the same class/lab/session/group are no-op; different schedules for a student in the spreadsheet or persisted registry return an Indonesian explanation rather than creating duplicates or silently moving the student. An invalid/conflicting batch is rolled back. The database annual unique key supplies the final race and alternate-writer guard after cutover (completed 2026-12-26).
 
 ## Shared SIAKAD tables
 
@@ -28,7 +28,7 @@ Upload locks the matching academic record before reading the participant registr
 
 ## Cutover
 
-On process startup the app checks user_siswa.nis's schema type and the siswas year schema/actual stored values. Current production already uses compact years, so compact input/output/storage works even before the physical CHAR conversion. A restored legacy snapshot with spaced years uses spaced year form values and writes. Both entered variants normalize to whichever persisted representation is active; malformed/nonconsecutive years are rejected on write. Legacy MEDIUMINT mode constrains NIS creation to lossless positive range/no leading zero; target VARCHAR mode allows up to 30 digits and retains stored text. **Restart the exam application after coordinated DDL** to enable target NIS input validation. Never permit writes during partially completed schema DDL.
+On process startup the app checks user_siswa.nis's schema type and the siswas year schema/actual stored values. Current production uses compact years and the physical CHAR(9) conversion. A restored legacy snapshot with spaced years uses spaced year form values and writes. Both entered variants normalize to whichever persisted representation is active; malformed/nonconsecutive years are rejected on write. Legacy MEDIUMINT mode constrains NIS creation to lossless positive range/no leading zero; target VARCHAR mode allows up to 30 digits and retains stored text. The exam application was restarted after coordinated DDL on 2026-12-26, enabling target NIS input validation. Both SIAKAD migration batches 226 and 227 are Ran; the Exam public login responds HTTP 200. Restart the exam application after any future relevant schema-type changes. Never permit writes during partially completed schema DDL.
 
 ## Verification
 
