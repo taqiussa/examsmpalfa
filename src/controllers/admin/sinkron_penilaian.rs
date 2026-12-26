@@ -419,6 +419,33 @@ pub async fn sinkron_execute(
         }
     };
 
+    let enrolled = match lock_current_enrollments(&mut tx, &validated).await {
+        Ok(enrolled) => enrolled,
+        Err((status, message)) => {
+            let _ = tx.rollback().await;
+            return render_preview_error(&ctx, status, &message);
+        }
+    };
+    // The preview is outside the transaction; a student may have moved to
+    // another class since the preview. Do not write assessment or report
+    // grades against a stale class assignment.
+    if rows
+        .iter()
+        .filter(|row| matches!(row.status, SyncStatus::Insert | SyncStatus::Update))
+        .any(|row| {
+            !row.nis_key
+                .as_ref()
+                .is_some_and(|nis| enrolled.contains(nis))
+        })
+    {
+        let _ = tx.rollback().await;
+        return render_preview_error(
+            &ctx,
+            StatusCode::CONFLICT,
+            "Daftar siswa berubah sejak preview. Muat ulang dan lakukan preview kembali.",
+        );
+    }
+
     for row in rows
         .iter_mut()
         .filter(|row| matches!(row.status, SyncStatus::Insert | SyncStatus::Update))
@@ -506,15 +533,20 @@ pub async fn sinkron_execute(
         }
     }
 
-    if let Err(error) =
-        recalculate_nilai_rapors(&mut tx, &validated, rapor_type_count, ctx.user.id).await
+    if let Err((status, message)) = recalculate_nilai_rapors(
+        &mut tx,
+        &validated,
+        &enrolled,
+        rapor_type_count,
+        ctx.user.id,
+    )
+    .await
     {
-        eprintln!("ERROR recalculate sinkron nilai rapor: {error:?}");
         let _ = tx.rollback().await;
         return render_preview_error(
             &ctx,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Sinkronisasi gagal menghitung nilai rapor; seluruh perubahan batch dibatalkan.",
+            status,
+            &format!("{message} Seluruh perubahan batch dibatalkan."),
         );
     }
 
@@ -540,16 +572,78 @@ pub async fn sinkron_execute(
     )
 }
 
-/// Reproduces `InputNilaiSimpanController`: the denominator is every report
-/// assessment configured for the class level, while the numerator is all of a
-/// student's assessment scores for this period and subject. Laravel deliberately
-/// does not filter that relation by `kelas_id`, so neither do we here.
+fn alternate_year(tahun: &str) -> String {
+    if tahun.contains(" / ") {
+        tahun.replace(" / ", "/")
+    } else {
+        tahun.replace('/', " / ")
+    }
+}
+
+/// The authoritative enrollment is one row for NIS/year, not a report card's
+/// historical kelas_id. Lock it across both detail writes and report writes.
+async fn lock_current_enrollments(
+    connection: &mut MySqlConnection,
+    context: &ValidatedContext,
+) -> Result<HashSet<String>, (StatusCode, String)> {
+    let selected = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT CAST(nis AS CHAR)
+        FROM siswas
+        WHERE tahun = ? AND kelas_id = ? AND nis IS NOT NULL
+        ORDER BY nis, id
+        FOR UPDATE
+        "#,
+    )
+    .bind(&context.tahun)
+    .bind(context.kelas_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(internal_error("memeriksa daftar siswa"))?;
+
+    let alternate = alternate_year(&context.tahun);
+    let mut enrolled = HashSet::with_capacity(selected.len());
+    for nis in selected {
+        let classes = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT CAST(kelas_id AS SIGNED)
+            FROM siswas
+            WHERE tahun IN (?, ?) AND nis = ?
+            ORDER BY id
+            FOR UPDATE
+            "#,
+        )
+        .bind(&context.tahun)
+        .bind(&alternate)
+        .bind(&nis)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(internal_error("memeriksa kelas siswa"))?;
+        if classes.as_slice() != [context.kelas_id] || !enrolled.insert(nis.clone()) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Kelas aktif NIS {nis} pada tahun {} tidak dapat ditentukan secara pasti. Periksa data kelas siswa sebelum sinkronisasi.",
+                    context.tahun
+                ),
+            ));
+        }
+    }
+    Ok(enrolled)
+}
+
+/// Preserve the existing assessment computation: the denominator is every
+/// configured report assessment for the class level; the numerator is all
+/// scores for the student's period and subject, without filtering kelas_id.
+/// The persistence identity is now NIS/year/semester/subject, independent
+/// of classroom transfers.
 async fn recalculate_nilai_rapors(
     connection: &mut MySqlConnection,
     context: &ValidatedContext,
+    enrolled: &HashSet<String>,
     rapor_type_count: i64,
     user_id: u64,
-) -> Result<(), sqlx::Error> {
+) -> Result<(), (StatusCode, String)> {
     let scores = sqlx::query_as::<_, RaporScore>(
         r#"
         SELECT CAST(s.nis AS CHAR) AS nis, CAST(COALESCE(SUM(p.nilai), 0) AS SIGNED) AS total_nilai
@@ -561,6 +655,7 @@ async fn recalculate_nilai_rapors(
          AND p.mata_pelajaran_id = ?
         WHERE s.tahun = ? AND s.kelas_id = ? AND s.nis IS NOT NULL
         GROUP BY s.nis
+        ORDER BY s.nis
         FOR UPDATE
         "#,
     )
@@ -570,32 +665,97 @@ async fn recalculate_nilai_rapors(
     .bind(&context.tahun)
     .bind(context.kelas_id)
     .fetch_all(&mut *connection)
-    .await?;
+    .await
+    .map_err(internal_error("menghitung nilai rapor"))?;
 
+    if scores.len() != enrolled.len() || scores.iter().any(|score| !enrolled.contains(&score.nis)) {
+        return Err((
+            StatusCode::CONFLICT,
+            "Daftar siswa berubah saat menghitung nilai rapor. Muat ulang dan lakukan preview kembali.".into(),
+        ));
+    }
+
+    let alternate = alternate_year(&context.tahun);
     for score in scores {
         // `total_nilai` and the count originate from integer Laravel columns;
         // integer division provides the same floor behavior for valid scores.
         let nilai = score.total_nilai.div_euclid(rapor_type_count) as i32;
-        sqlx::query(
+        let existing = sqlx::query_scalar::<_, u64>(
             r#"
-            INSERT INTO nilai_rapors
-                (tahun, semester, kelas_id, mata_pelajaran_id, nis, nilai, user_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
-            ON DUPLICATE KEY UPDATE
-                nilai = VALUES(nilai),
-                user_id = VALUES(user_id),
-                updated_at = NOW()
+            SELECT CAST(id AS UNSIGNED)
+            FROM nilai_rapors
+            WHERE tahun IN (?, ?) AND semester = ? AND nis = ? AND mata_pelajaran_id = ?
+            ORDER BY id
+            FOR UPDATE
             "#,
         )
         .bind(&context.tahun)
+        .bind(&alternate)
         .bind(context.semester.to_string())
-        .bind(context.kelas_id)
+        .bind(&score.nis)
         .bind(context.mata_pelajaran_id)
-        .bind(score.nis)
-        .bind(nilai)
-        .bind(user_id)
-        .execute(&mut *connection)
-        .await?;
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(internal_error("memeriksa data nilai rapor"))?;
+
+        let result = match existing.as_slice() {
+            [] => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO nilai_rapors
+                        (tahun, semester, kelas_id, mata_pelajaran_id, nis, nilai, user_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+                    "#,
+                )
+                .bind(&context.tahun)
+                .bind(context.semester.to_string())
+                .bind(context.kelas_id)
+                .bind(context.mata_pelajaran_id)
+                .bind(&score.nis)
+                .bind(nilai)
+                .bind(user_id)
+                .execute(&mut *connection)
+                .await
+            }
+            [id] => {
+                // Retain the existing row ID, even if it still points to the
+                // student's former class. The current enrollment owns kelas_id.
+                sqlx::query(
+                    r#"
+                    UPDATE nilai_rapors
+                    SET tahun = ?, kelas_id = ?, nilai = ?, user_id = ?, updated_at = NOW()
+                    WHERE id = ?
+                    "#,
+                )
+                .bind(&context.tahun)
+                .bind(context.kelas_id)
+                .bind(nilai)
+                .bind(user_id)
+                .bind(id)
+                .execute(&mut *connection)
+                .await
+            }
+            _ => return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "NIS {} memiliki lebih dari satu nilai rapor untuk tahun {}, semester {}, dan mata pelajaran yang dipilih. Hubungi administrator untuk memeriksa data ganda; tidak ada nilai rapor yang digabung atau dihapus.",
+                    score.nis, context.tahun, context.semester
+                ),
+            )),
+        };
+        match result {
+            Ok(_) => {}
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "Nilai rapor NIS {} sudah tersimpan oleh proses lain. Muat ulang dan lakukan preview kembali.",
+                        score.nis
+                    ),
+                ));
+            }
+            Err(error) => return Err(internal_error("menyimpan nilai rapor")(error)),
+        }
     }
 
     Ok(())
@@ -1418,6 +1578,177 @@ mod tests {
         test_db.teardown().await;
     }
 
+    async fn real_sync_response(db: &TestDb, seed: &SeedData, filter: &SinkronFilter) -> Response {
+        use axum::{Router, body::Body, http::Request};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .merge(crate::routes::web_routes::web_routes())
+            .layer(Extension(db.pool.clone()))
+            .layer(Extension(crate::test_support::build_test_tera()));
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sinkron-penilaian/sync")
+                .header("cookie", format!("auth_identity=web.{}", seed.admin_id))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(serde_urlencoded::to_string(filter).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn old_class(db: &MySqlPool) -> i64 {
+        sqlx::query("INSERT INTO kelas (nama, tingkat) VALUES ('7 Lama', '7')")
+            .execute(db)
+            .await
+            .unwrap()
+            .last_insert_id() as i64
+    }
+
+    async fn insert_report(
+        db: &MySqlPool,
+        seed: &SeedData,
+        filter: &SinkronFilter,
+        kelas: i64,
+        nilai: i32,
+    ) -> u64 {
+        sqlx::query(
+            "INSERT INTO nilai_rapors (tahun,semester,kelas_id,mata_pelajaran_id,nis,nilai,user_id,created_at,updated_at) VALUES (?,'1',?,?,?,?,?,'2000-01-01 00:00:00','2000-01-01 00:00:00')"
+        )
+        .bind(&seed.tahun).bind(kelas).bind(filter.mata_pelajaran_id)
+        .bind(&seed.nis).bind(nilai).bind(seed.guru_id)
+        .execute(db).await.unwrap().last_insert_id()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn real_router_moves_existing_report_grade_to_authoritative_class_without_new_row() {
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let filter = seed_sync_context(&test_db.pool, &seed, 83.0).await;
+        let old_class_id = old_class(&test_db.pool).await;
+        let original_id = insert_report(&test_db.pool, &seed, &filter, old_class_id, 40).await;
+
+        // An old classroom's assessment is still part of the existing Rust
+        // calculation. This test deliberately protects that formula.
+        add_rapor_score(&test_db.pool, &seed, &filter, 90, "lama").await;
+        sqlx::query("UPDATE penilaians SET kelas_id = ? WHERE nis = ?")
+            .bind(old_class_id)
+            .bind(&seed.nis)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+
+        let response = real_sync_response(&test_db, &seed, &filter).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reports: Vec<(u64,i64,i32,String,u64,String)> = sqlx::query_as(
+            "SELECT id, CAST(kelas_id AS SIGNED), nilai, CAST(nis AS CHAR), user_id, CAST(created_at AS CHAR) FROM nilai_rapors"
+        ).fetch_all(&test_db.pool).await.unwrap();
+        assert_eq!(
+            reports,
+            vec![(
+                original_id,
+                seed.kelas_id,
+                86,
+                seed.nis,
+                seed.admin_id,
+                "2000-01-01 00:00:00".into()
+            )]
+        );
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn real_router_reports_historical_duplicate_reports_and_rolls_back_detail_update() {
+        use axum::body::to_bytes;
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let filter = seed_sync_context(&test_db.pool, &seed, 83.0).await;
+        if crate::utils::schema::canonical() {
+            // Reproduce an unresolved historical duplicate before the new
+            // guarded unique constraint has been installed.
+            sqlx::query("ALTER TABLE nilai_rapors DROP INDEX nilai_rapors_identitas_unique")
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+        }
+        let old_class_id = old_class(&test_db.pool).await;
+        let old_id = insert_report(&test_db.pool, &seed, &filter, old_class_id, 61).await;
+        let current_id = insert_report(&test_db.pool, &seed, &filter, seed.kelas_id, 72).await;
+        sqlx::query(
+            "INSERT INTO penilaians (nis,tahun,semester,kelas_id,mata_pelajaran_id,kategori_nilai_id,jenis_penilaian_id,nilai) VALUES (?,?,'1',?,?,?,?,55)"
+        )
+        .bind(&seed.nis).bind(&seed.tahun).bind(seed.kelas_id)
+        .bind(filter.mata_pelajaran_id).bind(filter.kategori_nilai_id)
+        .bind(filter.jenis_penilaian_id).execute(&test_db.pool).await.unwrap();
+
+        let response = real_sync_response(&test_db, &seed, &filter).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains("memiliki lebih dari satu nilai rapor"));
+        assert!(message.contains("Seluruh perubahan batch dibatalkan"));
+        let score: i32 = sqlx::query_scalar("SELECT nilai FROM penilaians")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(score, 55);
+        let reports: Vec<(u64, i64, i32)> = sqlx::query_as(
+            "SELECT id, CAST(kelas_id AS SIGNED), nilai FROM nilai_rapors ORDER BY id",
+        )
+        .fetch_all(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            reports,
+            vec![(old_id, old_class_id, 61), (current_id, seed.kelas_id, 72)]
+        );
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn real_router_refuses_ambiguous_enrollment_without_writing_scores() {
+        use axum::body::to_bytes;
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let filter = seed_sync_context(&test_db.pool, &seed, 83.0).await;
+        if crate::utils::schema::canonical() {
+            sqlx::query("ALTER TABLE siswas DROP INDEX siswas_tahun_nis_unique")
+                .execute(&test_db.pool)
+                .await
+                .unwrap();
+        }
+        let old_class_id = old_class(&test_db.pool).await;
+        sqlx::query("INSERT INTO siswas (nis,tahun,kelas_id,tingkat) VALUES (?,?,?,7)")
+            .bind(&seed.nis)
+            .bind(&seed.tahun)
+            .bind(old_class_id)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+        let response = real_sync_response(&test_db, &seed, &filter).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 16384).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("tidak dapat ditentukan secara pasti"));
+        for table in ["penilaians", "nilai_rapors"] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&test_db.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+        test_db.teardown().await;
+    }
+
     #[tokio::test]
     #[serial]
     async fn preview_uses_exact_exam_score_and_validates_reference_pair() {
@@ -2143,6 +2474,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        let report_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nilai_rapors")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(report_count, 1);
         test_db.teardown().await;
     }
 }

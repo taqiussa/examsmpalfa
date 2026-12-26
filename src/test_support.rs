@@ -457,7 +457,7 @@ async fn init_schema(pool: &MySqlPool) {
             "ALTER TABLE penilaian_rapors MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NULL, MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL, MODIFY jenis_penilaian_id BIGINT UNSIGNED NOT NULL",
             "ALTER TABLE kunci_nilais MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL",
             "ALTER TABLE penilaians MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL, MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL, MODIFY jenis_penilaian_id BIGINT UNSIGNED NOT NULL, MODIFY user_id BIGINT UNSIGNED NULL",
-            "ALTER TABLE nilai_rapors MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL",
+            "ALTER TABLE nilai_rapors MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL, ADD UNIQUE KEY nilai_rapors_identitas_unique (tahun, semester, nis, mata_pelajaran_id)",
         ];
         for sql in target {
             sqlx::query(sql).execute(pool).await.unwrap();

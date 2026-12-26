@@ -23,7 +23,7 @@ Upload locks the matching academic record before reading the participant registr
 ## Shared SIAKAD tables
 
 - user_siswa, siswas, penilaians, nilai_rapors, biodatas, orang_tuas, absensis: NIS treated as a string, preserving leading zeros. Legacy numeric NIS is explicitly cast to CHAR when decoded by SQLx.
-- Academic years CHAR(9); semester TINYINT UNSIGNED (1/2) for SIAKAD core tables. Semester filters and grade-lock checks keep historical business rules. Grade sync accepts only valid exact integral grades in 0–100, and preserves transaction, update-or-insert, locked-grade, duplicate/conflict safeguards. No grade formula change.
+- Academic years CHAR(9); semester TINYINT UNSIGNED (1/2) for SIAKAD core tables. The report grade identity is `UNIQUE (tahun, semester, nis, mata_pelajaran_id)`, independent of class transfers; the old class-specific unique index is retained for lookup. Sync locks the current student enrollment and updates the single existing report row by ID, assigning the authoritative class; if multiple historical rows exist, it reports the conflict in Indonesian and rolls back the entire batch without merging or deleting data. Semester filters and grade-lock checks keep historical business rules. Grade sync accepts only valid exact integral grades in 0–100, and preserves transaction, update-or-insert, locked-grade, duplicate/conflict safeguards. No grade formula change.
 - IDs pointing at unsigned parent keys are exact SQL unsigned types; existing UI/API identifiers are signed i64 in positive domain and explicit casts where reading mixed old/new schemas. No exam internal PK signedness is changed.
 
 ## Cutover
