@@ -7,7 +7,7 @@ use axum::{
 use calamine::{Data, Reader, open_workbook_auto_from_rs};
 use sqlx::MySqlPool;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     io::{Cursor, Write},
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -17,7 +17,7 @@ use crate::{
     utils::{page_context::PageContext, render::render},
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct UploadedPesertaRow {
     tahun: String,
     nis: String,
@@ -288,65 +288,158 @@ pub async fn upload_peserta_action(
         return upload_error_response(is_htmx, "Tidak ada baris peserta yang valid di file Excel.");
     }
 
-    let mut seen = HashSet::new();
-    let unique_rows = rows
-        .into_iter()
-        .filter(|row| {
-            seen.insert((
-                row.tahun.clone(),
-                row.nis.clone(),
-                row.lab_kode.clone(),
-                row.sesi,
-                row.gelombang,
-            ))
-        })
-        .collect::<Vec<_>>();
-
-    let mut tx = match db.begin().await {
-        Ok(tx) => tx,
-        Err(_) => {
-            return upload_error_response(is_htmx, "Gagal memulai transaksi upload peserta.");
-        }
+    let (inserted, unchanged) = match persist_participants(&db, rows).await {
+        Ok(result) => result,
+        Err(message) => return upload_error_response(is_htmx, &message),
     };
 
+    let mut headers = flash_success(&format!(
+        "Berhasil memproses {} peserta: {} peserta baru, {} sudah terdaftar dengan jadwal yang sama.",
+        inserted + unchanged,
+        inserted,
+        unchanged
+    ));
+    if is_htmx {
+        headers.insert(
+            "HX-Trigger-After-Settle",
+            "refresh-progress,refresh-status-peserta".parse().unwrap(),
+        );
+    }
+    (headers, Html(String::new())).into_response()
+}
+/// One global assignment per academic year and student. Do not silently
+/// replace a participant's existing schedule; completed attempt history and
+/// token eligibility may depend on that assignment.
+fn same_assignment(a: &UploadedPesertaRow, b: &UploadedPesertaRow) -> bool {
+    a.kelas_id == b.kelas_id
+        && a.lab_kode == b.lab_kode
+        && a.sesi == b.sesi
+        && a.gelombang == b.gelombang
+}
+
+fn unique_participants(rows: Vec<UploadedPesertaRow>) -> Result<Vec<UploadedPesertaRow>, String> {
+    let mut unique: BTreeMap<(String, String), UploadedPesertaRow> = BTreeMap::new();
+    for row in rows {
+        let key = (row.tahun.clone(), row.nis.clone());
+        if !crate::utils::schema::valid_nis(&row.nis) {
+            return Err(format!(
+                "NIS {} tidak valid. Gunakan NIS sesuai data siswa.",
+                row.nis
+            ));
+        }
+        if let Some(previous) = unique.get(&key) {
+            if !same_assignment(previous, &row) {
+                return Err(format!(
+                    "NIS {} pada tahun {} memiliki data jadwal yang berbeda dalam file Excel. Pastikan satu siswa hanya memiliki satu jadwal.",
+                    row.nis, row.tahun
+                ));
+            }
+            // An identical row repeated in an Excel file is harmless.
+            continue;
+        }
+        unique.insert(key, row);
+    }
+    // Order row locks by year/NIS so concurrent uploads acquire them consistently.
+    Ok(unique.into_values().collect())
+}
+
+async fn persist_participants(
+    db: &MySqlPool,
+    rows: Vec<UploadedPesertaRow>,
+) -> Result<(usize, usize), String> {
+    let unique_rows = unique_participants(rows)?;
+    let mut tx = db.begin().await.map_err(|error| {
+        eprintln!("ERROR beginning participant upload: {error:?}");
+        "Gagal memulai transaksi upload peserta.".to_string()
+    })?;
     let mut inserted = 0usize;
+    let mut unchanged = 0usize;
+
     for row in unique_rows {
-        let exists = sqlx::query_scalar::<_, i64>(
+        // Lock the corresponding academic record first. This serializes the
+        // writer even on the old schema, before UNIQUE(tahun, nis) is installed.
+        // Use locking reads so a concurrent committed insert is visible.
+        let students = sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT COUNT(*)
+            SELECT CAST(id AS SIGNED)
             FROM siswas
             WHERE nis = ? AND tahun = ?
+            ORDER BY id
+            FOR UPDATE
             "#,
         )
         .bind(&row.nis)
         .bind(&row.tahun)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
-        .unwrap_or(0);
+        .map_err(|error| {
+            eprintln!("ERROR locking student in participant upload: {error:?}");
+            "Gagal memeriksa data siswa. Silakan coba lagi.".to_string()
+        })?;
 
-        if exists == 0 {
-            let _ = tx.rollback().await;
-            return upload_error_response(
-                is_htmx,
-                &format!(
-                    "NIS {} pada tahun {} tidak ditemukan di data siswa.",
-                    row.nis, row.tahun
-                ),
-            );
+        if students.is_empty() {
+            return Err(format!(
+                "NIS {} pada tahun {} tidak ditemukan di data siswa.",
+                row.nis, row.tahun
+            ));
         }
 
-        let res = sqlx::query(
+        // Recognize historical spaced and compact year spellings without
+        // allowing two annual registrations for the same student.
+        let alternate = if row.tahun.contains(" / ") {
+            row.tahun.replace(" / ", "/")
+        } else {
+            row.tahun.replace('/', " / ")
+        };
+        let existing = sqlx::query_as::<_, (Option<i64>, String, i32, i32)>(
+            r#"
+            SELECT CAST(kelas_id AS SIGNED), CAST(lab_kode AS CHAR),
+                   CAST(sesi AS SIGNED), CAST(gelombang AS SIGNED)
+            FROM ujian_pesertas
+            WHERE tahun IN (?, ?) AND nis = ?
+            ORDER BY id
+            FOR UPDATE
+            "#,
+        )
+        .bind(&row.tahun)
+        .bind(&alternate)
+        .bind(&row.nis)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| {
+            eprintln!("ERROR locking participant registry: {error:?}");
+            "Gagal memeriksa jadwal peserta. Silakan coba lagi.".to_string()
+        })?;
+
+        if existing.len() > 1 {
+            return Err(format!(
+                "NIS {} pada tahun {} tercatat pada lebih dari satu jadwal. Hubungi administrator untuk memeriksa jadwal sebelum upload.",
+                row.nis, row.tahun
+            ));
+        }
+        if let Some((kelas_id, lab, sesi, gelombang)) = existing.first() {
+            if *kelas_id == Some(row.kelas_id)
+                && *lab == row.lab_kode
+                && *sesi == row.sesi
+                && *gelombang == row.gelombang
+            {
+                unchanged += 1;
+                continue;
+            }
+            return Err(format!(
+                "NIS {} pada tahun {} sudah terdaftar di Lab {}, sesi {}, gelombang {}. Data kelas atau jadwal berbeda; jadwal lama tidak diubah. Hubungi administrator jika perlu mengganti jadwal.",
+                row.nis, row.tahun, lab, sesi, gelombang
+            ));
+        }
+
+        // Never use ON DUPLICATE KEY UPDATE here: after adding the annual
+        // unique index that would silently replace a student's schedule.
+        let result = sqlx::query(
             r#"
             INSERT INTO ujian_pesertas
                 (tahun, nis, kelas_id, lab_kode, sesi, gelombang, created_at, updated_at)
             VALUES
                 (?, ?, ?, ?, ?, ?, NOW(), NOW())
-            ON DUPLICATE KEY UPDATE
-                kelas_id = VALUES(kelas_id),
-                lab_kode = VALUES(lab_kode),
-                sesi = VALUES(sesi),
-                gelombang = VALUES(gelombang),
-                updated_at = NOW()
             "#,
         )
         .bind(&row.tahun)
@@ -357,36 +450,29 @@ pub async fn upload_peserta_action(
         .bind(row.gelombang)
         .execute(&mut *tx)
         .await;
-
-        match res {
+        match result {
             Ok(_) => inserted += 1,
-            Err(e) => {
-                eprintln!(
-                    "ERROR upload_peserta_action: failed inserting nis {}: {:?}",
-                    row.nis, e
-                );
-                let _ = tx.rollback().await;
-                return upload_error_response(is_htmx, "Gagal menyimpan data peserta ke database.");
+            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+                return Err(format!(
+                    "NIS {} pada tahun {} sudah terdaftar. Muat ulang data peserta dan periksa jadwal sebelum mencoba lagi.",
+                    row.nis, row.tahun
+                ));
+            }
+            Err(error) => {
+                eprintln!("ERROR inserting participant: {error:?}");
+                return Err("Gagal menyimpan data peserta. Silakan coba lagi.".to_string());
             }
         }
     }
+    // An early return discards the transaction, including previous rows.
+    tx.commit().await.map_err(|error| {
+        eprintln!("ERROR committing participant upload: {error:?}");
+        "Gagal menyelesaikan upload peserta. Silakan coba lagi.".to_string()
+    })?;
 
-    if tx.commit().await.is_err() {
-        return upload_error_response(is_htmx, "Gagal menyelesaikan upload peserta.");
-    }
-
-    let mut headers = flash_success(&format!(
-        "Berhasil memproses {} peserta dari file Excel.",
-        inserted
-    ));
-    if is_htmx {
-        headers.insert(
-            "HX-Trigger-After-Settle",
-            "refresh-progress,refresh-status-peserta".parse().unwrap(),
-        );
-    }
-    (headers, Html(String::new())).into_response()
+    Ok((inserted, unchanged))
 }
+
 fn upload_error_response(is_htmx: bool, message: &str) -> axum::response::Response {
     let headers = flash_error(message);
     if is_htmx {
@@ -396,27 +482,21 @@ fn upload_error_response(is_htmx: bool, message: &str) -> axum::response::Respon
 }
 
 fn flash_success(message: &str) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "HX-Trigger",
-        format!(
-            r#"{{"flash":{{"message":"{}","type":"success"}}}}"#,
-            message
-        )
-        .parse()
-        .unwrap(),
-    );
-    headers
+    flash_message(message, "success")
 }
 
 fn flash_error(message: &str) -> HeaderMap {
+    flash_message(message, "error")
+}
+
+fn flash_message(message: &str, kind: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        "HX-Trigger",
-        format!(r#"{{"flash":{{"message":"{}","type":"error"}}}}"#, message)
-            .parse()
-            .unwrap(),
-    );
+    let value = serde_json::json!({"flash": {"message": message, "type": kind}});
+    // JSON serialization protects quotes, newlines and other input data,
+    // rather than constructing a malformed HX-Trigger header by hand.
+    if let Ok(value) = HeaderValue::from_str(&value.to_string()) {
+        headers.insert("HX-Trigger", value);
+    }
     headers
 }
 
@@ -601,9 +681,17 @@ fn cell_to_string(cell: &Data) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        UploadedPesertaRow, build_draft_xlsx, fetch_draft_example, parse_excel_rows, parse_lab_code,
+        UploadedPesertaRow, build_draft_xlsx, fetch_draft_example, flash_error, parse_excel_rows,
+        parse_lab_code, persist_participants, unique_participants,
+    };
+    use crate::test_support::{SeedData, TestDb, seed_base_data};
+    use axum::{
+        Extension, Router,
+        body::Body,
+        http::{Request, StatusCode},
     };
     use serial_test::serial;
+    use tower::ServiceExt;
 
     #[test]
     fn generated_draft_can_be_parsed_by_upload_importer() {
@@ -636,6 +724,252 @@ mod tests {
         assert_eq!(parse_lab_code("1", 2).unwrap(), "01");
         assert_eq!(parse_lab_code("15", 2).unwrap(), "15");
         assert!(parse_lab_code("16", 2).is_err());
+    }
+
+    fn assignment(seed: &SeedData) -> UploadedPesertaRow {
+        UploadedPesertaRow {
+            tahun: seed.tahun.clone(),
+            nis: seed.nis.clone(),
+            kelas_id: seed.kelas_id,
+            lab_kode: "01".to_owned(),
+            gelombang: 1,
+            sesi: 1,
+        }
+    }
+
+    async fn upload_excel(
+        db: &TestDb,
+        seed: &SeedData,
+        row: &UploadedPesertaRow,
+    ) -> serde_json::Value {
+        let app = Router::new()
+            .merge(crate::routes::web_routes::web_routes())
+            .layer(Extension(db.pool.clone()))
+            .layer(Extension(crate::test_support::build_test_tera()));
+        let boundary = "exam-dedupe-boundary";
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"peserta.xlsx\"\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+        ).into_bytes();
+        body.extend(build_draft_xlsx(row).unwrap());
+        body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/upload-peserta")
+                    .header("cookie", format!("auth_identity=web.{}", seed.guru_id))
+                    .header("HX-Request", "true")
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_str(
+            response
+                .headers()
+                .get("HX-Trigger")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn identical_spreadsheet_rows_are_deduplicated_but_conflicting_ones_are_rejected() {
+        let row = UploadedPesertaRow {
+            tahun: crate::utils::tahun::data_tahun(),
+            nis: "12345".into(),
+            kelas_id: 7,
+            lab_kode: "01".into(),
+            sesi: 1,
+            gelombang: 1,
+        };
+        assert_eq!(
+            unique_participants(vec![row.clone(), row.clone()])
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut different = row.clone();
+        different.gelombang = 2;
+        assert!(
+            unique_participants(vec![row, different])
+                .unwrap_err()
+                .contains("jadwal yang berbeda dalam file Excel")
+        );
+    }
+
+    #[test]
+    fn user_facing_error_is_valid_json_even_for_excel_input_with_quotes() {
+        let message = "NIS \"123\" pada tahun tidak valid.\nPeriksa file.";
+        let headers = flash_error(message);
+        let data: serde_json::Value =
+            serde_json::from_str(headers.get("HX-Trigger").unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(data["flash"]["type"], "error");
+        assert_eq!(data["flash"]["message"], message);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn upload_route_preserves_assignment_and_reports_schedule_conflict() {
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let row = assignment(&seed);
+        let first = upload_excel(&test_db, &seed, &row).await;
+        assert_eq!(first["flash"]["type"], "success");
+        let original: (i64, String, String) = sqlx::query_as(
+            "SELECT id, CAST(nis AS CHAR), CAST(updated_at AS CHAR) FROM ujian_pesertas",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(original.1, seed.nis);
+        let identical = upload_excel(&test_db, &seed, &row).await;
+        assert_eq!(identical["flash"]["type"], "success");
+        assert!(
+            identical["flash"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("0 peserta baru")
+        );
+
+        let mut different = row.clone();
+        different.sesi = 2;
+        let rejected = upload_excel(&test_db, &seed, &different).await;
+        assert_eq!(rejected["flash"]["type"], "error");
+        assert!(
+            rejected["flash"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("jadwal lama tidak diubah")
+        );
+        let actual: (i64, String, String) = sqlx::query_as(
+            "SELECT id, CAST(nis AS CHAR), CAST(updated_at AS CHAR) FROM ujian_pesertas",
+        )
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+        assert_eq!(original, actual);
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ujian_pesertas")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn concurrent_uploads_cannot_register_two_schedules_for_one_student() {
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let row = assignment(&seed);
+        let mut different = row.clone();
+        different.sesi = 2;
+        let (a, b) = tokio::join!(
+            persist_participants(&test_db.pool, vec![row]),
+            persist_participants(&test_db.pool, vec![different]),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(
+            a.err()
+                .or_else(|| b.err())
+                .unwrap()
+                .contains("sudah terdaftar")
+        );
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ujian_pesertas")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn invalid_second_student_rolls_back_first_student_in_batch() {
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let row = assignment(&seed);
+        let mut missing = row.clone();
+        missing.nis = "99999".into();
+        let error = persist_participants(&test_db.pool, vec![row, missing])
+            .await
+            .unwrap_err();
+        assert!(error.contains("tidak ditemukan di data siswa"));
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ujian_pesertas")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn participant_can_have_one_schedule_in_each_academic_year() {
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let row = assignment(&seed);
+        let mut previous = row.clone();
+        previous.tahun = crate::utils::tahun::format_year(2020, 2021);
+        previous.gelombang = 2;
+        sqlx::query("INSERT INTO siswas (nis, tahun, kelas_id, tingkat) VALUES (?, ?, ?, 7)")
+            .bind(&previous.nis)
+            .bind(&previous.tahun)
+            .bind(previous.kelas_id)
+            .execute(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            persist_participants(&test_db.pool, vec![row, previous])
+                .await
+                .unwrap(),
+            (2, 0)
+        );
+        test_db.teardown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn historical_multi_schedule_is_reported_without_deletion() {
+        if crate::utils::schema::canonical() {
+            return;
+        }
+        let Some(test_db) = TestDb::try_new().await else {
+            return;
+        };
+        let seed = seed_base_data(&test_db.pool).await;
+        let row = assignment(&seed);
+        for sesi in [1, 2] {
+            sqlx::query("INSERT INTO ujian_pesertas (tahun, nis, kelas_id, lab_kode, sesi, gelombang) VALUES (?, ?, ?, '01', ?, 1)")
+                .bind(&row.tahun).bind(&row.nis).bind(row.kelas_id).bind(sesi)
+                .execute(&test_db.pool).await.unwrap();
+        }
+        let error = persist_participants(&test_db.pool, vec![row])
+            .await
+            .unwrap_err();
+        assert!(error.contains("lebih dari satu jadwal"));
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM ujian_pesertas")
+            .fetch_one(&test_db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        test_db.teardown().await;
     }
 
     #[tokio::test]

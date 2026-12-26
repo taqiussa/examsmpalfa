@@ -10,9 +10,15 @@ The SIAKAD Laravel repo owns the coordinated schema migration. Do not run old SQ
 | hasil_nilais | id, ujian_id signed BIGINT; nis VARCHAR(30) NOT NULL, mata_pelajaran_id unsigned BIGINT, tahun CHAR(9) NOT NULL; existing exact DECIMAL(5,2) results and unique key unchanged |
 | ujian_jawabans | internal signed BIGINT ids; nis VARCHAR(30) NOT NULL; existing scores, answer/status constraints preserved |
 | ujian_pengerjaans | internal signed BIGINT ids; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NULL, kelas_id BIGINT UNSIGNED NULL, session/gelombang unsigned tinyint NULL, existing status/deadline/total_nilai preserved |
-| ujian_pesertas | id signed BIGINT; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NOT NULL, kelas_id BIGINT UNSIGNED NULL, sesi/gelombang unsigned tinyint; existing unique year/NIS/lab/session/group key preserved |
+| ujian_pesertas | id signed BIGINT; nis VARCHAR(30) NOT NULL, tahun CHAR(9) NOT NULL, kelas_id BIGINT UNSIGNED NULL, sesi/gelombang unsigned tinyint; legacy unique year/NIS/lab/session/group; planned shared migration strengthens uniqueness to year/NIS; group lookup index unchanged |
 | ujian_tokens | id/ujian_id signed BIGINT; tahun CHAR(9) NULL; existing token and group data preserved |
 | ujian_soals, soals | existing signed BIGINT internal identifiers, uniqueness and foreign keys, question and grading columns unchanged |
+
+## Global exam participant registry
+
+Each student has a single global assignment per academic year: `UNIQUE (tahun, nis)`. This constraint is owned by the coordinated SIAKAD migration, not an unattended SQLx migration. The previous unique key on year/NIS/lab/session/group becomes redundant; preserve the group lookup index. The existing duplicate rows require owner-approved reconciliation and a backup before constraint application. Do not remove or rewrite historical exam attempts, answers or results: `ujian_pengerjaans` independently stores its exam/token and original schedule, with no foreign key to `ujian_pesertas.id`.
+
+Upload locks the matching academic record before reading the participant registry. Repeat uploads of the same class/lab/session/group are no-op; different schedules for a student in the spreadsheet or persisted registry return an Indonesian explanation rather than creating duplicates or silently moving the student. An invalid/conflicting batch is rolled back. The database annual unique key supplies the final race and alternate-writer guard after cutover.
 
 ## Shared SIAKAD tables
 

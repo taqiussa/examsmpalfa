@@ -281,7 +281,9 @@ async fn init_schema(pool: &MySqlPool) {
             tingkat INT NOT NULL,
             created_at DATETIME,
             updated_at DATETIME,
-            FOREIGN KEY (kelas_id) REFERENCES kelas(id)
+            FOREIGN KEY (kelas_id) REFERENCES kelas(id),
+            KEY siswas_nis_index (nis),
+            KEY siswas_tahun_index (tahun)
         );
 
         CREATE TABLE mata_pelajarans (
@@ -332,6 +334,21 @@ async fn init_schema(pool: &MySqlPool) {
             created_by BIGINT,
             created_at DATETIME,
             updated_at DATETIME
+        );
+
+        CREATE TABLE ujian_pesertas (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            tahun VARCHAR(20) NOT NULL,
+            nis VARCHAR(50) NOT NULL,
+            kelas_id BIGINT NULL,
+            lab_kode CHAR(2) NOT NULL,
+            sesi TINYINT UNSIGNED NOT NULL,
+            gelombang TINYINT UNSIGNED NOT NULL,
+            created_at DATETIME NOT NULL DEFAULT NOW(),
+            updated_at DATETIME NOT NULL DEFAULT NOW(),
+            UNIQUE KEY unique_global_exam_participant (tahun, nis, lab_kode, sesi, gelombang),
+            KEY idx_ujian_pesertas_group (tahun, lab_kode, sesi, gelombang),
+            KEY idx_ujian_pesertas_nis (nis)
         );
 
         CREATE TABLE hasil_nilais (
@@ -427,13 +444,14 @@ async fn init_schema(pool: &MySqlPool) {
     if crate::utils::schema::canonical() {
         let target = [
             "ALTER TABLE user_siswa MODIFY nis VARCHAR(30) NOT NULL",
-            "ALTER TABLE siswas MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY tingkat TINYINT UNSIGNED NOT NULL",
+            "ALTER TABLE siswas MODIFY nis VARCHAR(30) NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY tingkat TINYINT UNSIGNED NOT NULL, ADD UNIQUE KEY siswas_tahun_nis_unique (tahun, nis)",
             "ALTER TABLE kelas MODIFY tingkat TINYINT UNSIGNED NOT NULL",
             "ALTER TABLE mata_pelajarans MODIFY id BIGINT UNSIGNED AUTO_INCREMENT",
             "ALTER TABLE biodatas MODIFY nis VARCHAR(30) NOT NULL",
             "ALTER TABLE orang_tuas MODIFY nis VARCHAR(30) NOT NULL",
             "ALTER TABLE absensis MODIFY nis VARCHAR(30) NOT NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NOT NULL, MODIFY kehadiran_id BIGINT UNSIGNED NOT NULL, MODIFY user_id BIGINT UNSIGNED NULL",
             "ALTER TABLE ujians MODIFY tahun CHAR(9) NOT NULL",
+            "ALTER TABLE ujian_pesertas MODIFY tahun CHAR(9) NOT NULL, MODIFY nis VARCHAR(30) NOT NULL, MODIFY kelas_id BIGINT UNSIGNED NULL, ADD UNIQUE KEY ujian_pesertas_tahun_nis_unique (tahun, nis), DROP INDEX unique_global_exam_participant",
             "ALTER TABLE hasil_nilais MODIFY nis VARCHAR(30) NOT NULL, MODIFY tahun CHAR(9) NOT NULL, MODIFY mata_pelajaran_id BIGINT UNSIGNED NOT NULL",
             "ALTER TABLE jenis_penilaians MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL",
             "ALTER TABLE penilaian_rapors MODIFY tahun CHAR(9) NOT NULL, MODIFY semester TINYINT UNSIGNED NULL, MODIFY kategori_nilai_id BIGINT UNSIGNED NOT NULL, MODIFY jenis_penilaian_id BIGINT UNSIGNED NOT NULL",
